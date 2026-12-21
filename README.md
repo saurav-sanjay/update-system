@@ -69,11 +69,11 @@ curl -fsSL https://raw.githubusercontent.com/saurav-sanjay/update-system/main/in
 
 ### Debian / Ubuntu `.deb` Package
 
-Download `update-system_1.1.0_all.deb` from the **Releases** page and install with `apt`:
+Download `update-system_1.1.1_all.deb` from the **Releases** page and install with `apt`:
 
 ```bash
-curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.1.0/update-system_1.1.0_all.deb
-sudo apt install ./update-system_1.1.0_all.deb
+curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.1.1/update-system_1.1.1_all.deb
+sudo apt install ./update-system_1.1.1_all.deb
 ```
 
 Remove anytime with `sudo apt remove update-system`.
@@ -215,7 +215,7 @@ make test   # Run unit and pseudo-terminal UI tests
 
 ## Versioning & Changelog
 
-This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.1.0.md](docs/releases/v1.1.0.md) for release history and notes.
+This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.1.1.md](docs/releases/v1.1.1.md) for release history and notes.
 
 ## License
 

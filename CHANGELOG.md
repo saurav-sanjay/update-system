@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-21
+
+### Added
+- Live `StatusSpinner` with elapsed timer, terminal-width truncation, and slow-step hints (e.g., `softwareupdate -l` displays `can take 15-60s; use --no-macos to skip` after 4s) on interactive TTYs, with plain `[INFO]`/`[OK]` lines on non-TTY output.
+- Progress and elapsed-time summaries for APT/Homebrew index refreshes, all update checks (`APT`, `Snap`, `Homebrew`, `mas`, `softwareupdate`, `Antigravity`, Homebrew cask ownership check), cleanup discovery (`APT`, `Snap`, `Homebrew`), and macOS Antigravity `.dmg` mount/copy/detach steps.
+- Unit and PTY tests covering `StatusSpinner` in both non-TTY and interactive TTY modes.
+
 ## [1.1.0] - 2026-12-21
 
 ### Added

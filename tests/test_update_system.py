@@ -835,6 +835,58 @@ class UpdateSystemTests(unittest.TestCase):
                 self.mod.is_antigravity_running = orig_running
                 self.mod.platform.machine = orig_machine
 
+    def test_status_spinner_non_tty_and_tty(self) -> None:
+        import io
+        import re
+        from contextlib import redirect_stdout
+
+        # Non-TTY: prints plain [INFO] + [OK] with elapsed time, no carriage returns or ANSI frames.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            with self.mod.StatusSpinner("Querying Apple Software Update") as sp:
+                sp.finish("Up to date")
+        non_tty_out = re.sub(r"\x1b\[[0-9;]*m", "", buf.getvalue())
+        self.assertIn("[INFO] Querying Apple Software Update...", non_tty_out)
+        self.assertIn("[OK] Querying Apple Software Update — Up to date", non_tty_out)
+        self.assertNotIn("\r", non_tty_out)
+
+        # TTY (PTY child): emits animated spinner with slow hint, clears line cleanly, logs summary.
+        master_fd, slave_fd = pty.openpty()
+        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+        pid = os.fork()
+        if pid == 0:
+            os.close(master_fd)
+            os.dup2(slave_fd, 1)
+            if slave_fd > 1:
+                os.close(slave_fd)
+            with self.mod.StatusSpinner(
+                "Querying Apple Software Update",
+                slow_hint="use --no-macos to skip",
+                slow_after_sec=0.05,
+            ) as sp:
+                time.sleep(0.25)
+                sp.finish("1 update(s) available")
+            sys.stdout.flush()
+            os._exit(0)
+
+        os.close(slave_fd)
+        captured = bytearray()
+        while True:
+            try:
+                chunk = os.read(master_fd, 4096)
+                if not chunk:
+                    break
+                captured.extend(chunk)
+            except OSError:
+                break
+        _, status = os.waitpid(pid, 0)
+        os.close(master_fd)
+        tty_out = captured.decode("utf-8", errors="replace")
+        self.assertEqual(os.waitstatus_to_exitcode(status), 0, tty_out)
+        self.assertIn("Querying Apple Software Update", tty_out)
+        self.assertIn("use --no-macos to skip", tty_out)
+        self.assertIn("1 update(s) available", tty_out)
+
 
 if __name__ == "__main__":
     unittest.main()
