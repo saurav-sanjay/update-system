@@ -43,7 +43,7 @@ jobs:
         if: steps.notes.outputs.use_file == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: "update-system ${GITHUB_REF_NAME}"
+          name: "update-system ${{ github.ref_name }}"
           body_path: ${{ steps.notes.outputs.body_path }}
           files: |
             dist/update-system-${{ github.ref_name }}.tar.gz
@@ -54,7 +54,7 @@ jobs:
         if: steps.notes.outputs.use_file != 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: "update-system ${GITHUB_REF_NAME}"
+          name: "update-system ${{ github.ref_name }}"
           generate_release_notes: true
           files: |
             dist/update-system-${{ github.ref_name }}.tar.gz
