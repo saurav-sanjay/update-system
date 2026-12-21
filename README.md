@@ -210,9 +210,9 @@ $ update-system --dry-run
 [INFO] Checking antigravity.google/download for latest release...
 
 ==> Available Updates (Dry Run)
-  [APT]  curl                         8.5.0-2 -> 8.5.0-3
-  [SNAP] firefox                      161.0-1 (r9303) -> 162.0-1 (r9362) [313MB]
-  [APP]  antigravity                  2.41.1 -> 2.42.0 [tarball]
+  [APT]    curl                         8.5.0-2 -> 8.5.0-3
+  [SNAP]   firefox                      161.0-1 (r9303) -> 162.0-1 (r9362) [313MB]
+  [APP]    antigravity                  2.41.1 -> 2.42.0 [tarball]
 
 ==> Available Cleanup Tasks (Dry Run)
   [APT]  Clean APT .deb cache (42.3 MB in /var/cache/apt/archives)
@@ -224,6 +224,28 @@ $ update-system --dry-run
 ==> Summary
 Elapsed time: 0m 4s
 [OK] Dry run completed (no packages were upgraded or removed).
+```
+
+Windows dry-run preview:
+
+```text
+PS> update-system --dry-run
+
+==> Checking winget Updates
+[OK] Refreshing winget sources — Sources refreshed (1.8s)
+[OK] Checking outdated winget packages — 1 package(s) available (2.4s)
+
+==> Checking Scoop Updates
+[OK] Refreshing Scoop & buckets — Buckets refreshed (1.2s)
+[OK] Checking outdated Scoop apps — 1 app(s) available (0.5s)
+
+==> Checking Windows Updates
+[OK] Querying Windows Update — 1 update(s) available (6.2s)
+
+==> Available Updates (Dry Run)
+  [WINGET] PowerShell                   7.4.6 -> 7.5.0
+  [SCOOP]  jq                           1.7.0 -> 1.7.1
+  [WIN]    2026-12 Cumulative Update    KB5048667 [50.0 MB, restart]
 ```
 
 ---
