@@ -34,6 +34,7 @@ uninstall:
 	./uninstall.sh
 
 deb: lint
+	@command -v dpkg-deb >/dev/null 2>&1 || { echo "Error: dpkg-deb is required to build .deb packages (Debian/Ubuntu only)." >&2; exit 1; }
 	rm -rf "$(DEB_ROOT)"
 	mkdir -p "$(DEB_ROOT)/DEBIAN" \
 		"$(DEB_ROOT)/usr/bin" \

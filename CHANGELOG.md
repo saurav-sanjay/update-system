@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-21
+
+### Added
+- **macOS support** (Apple Silicon & Intel, macOS 12+):
+  - Homebrew formulae (`[BREW]`) and casks (`[CASK]`) via `brew update`, `brew outdated --json=v2` (skipping/reporting pinned formulae; optional `--greedy` for auto-updating casks), selective `brew upgrade`, and unprivileged cleanup (`brew autoremove`, `brew cleanup`).
+  - Optional Mac App Store integration (`[MAS]`) via `mas outdated` and `mas upgrade <ids...>`.
+  - macOS system updates (`[MACOS]`) via `softwareupdate -l` and `sudo softwareupdate -i`, with Apple Silicon Volume Owner auth warnings and restart tracking (`--macos-only`, `--no-macos`).
+  - Antigravity macOS `.app` / `.dmg` updater (`[APP] antigravity`): auto-detects `/Applications/Antigravity.app` or `~/Applications/Antigravity.app`, skips when managed by Homebrew Cask, reads version from `Contents/Resources/app.asar` (with `Info.plist` fallback), supports `darwin-arm` (including under Rosetta 2) and `darwin-x64`, mounts via `hdiutil attach -plist`, copies with `ditto`, swaps atomically with rollback, and always detaches cleanly.
+- New CLI flags: `--brew-only`, `--mas-only`, `--macos-only`, `--no-macos`, and `--greedy`.
+- Cross-platform macOS unit tests and `macos-latest` GitHub Actions CI job.
+- `install.sh`: macOS Python `3.10+` discovery (Homebrew & python.org paths without triggering Xcode CLT GUI prompt), stable Homebrew symlink pinning, Homebrew `python3` auto-install fallback, Bash 3.2 `set -u` empty-array safety, and `zsh` (`~/.zshrc`) PATH hint.
+
+### Fixed
+- `install.sh`: Walk up to the nearest existing ancestor directory before deciding whether `sudo` is needed, avoiding unnecessary `sudo` prompts when `~/.local` does not yet exist.
+
 ## [1.0.1] - 2026-12-21
 
 ### Fixed

@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-latest]
 
     steps:
       - uses: actions/checkout@v4
@@ -26,13 +26,17 @@ jobs:
       - name: Run test suite
         run: make test
 
-      - name: Verify install, uninstall, .deb, and dist packaging
+      - name: Verify install and uninstall
         run: |
           tmp_home="$(mktemp -d)"
           HOME="$tmp_home" ./install.sh
           PATH="$tmp_home/.local/bin:$PATH" update-system --version
           PATH="$tmp_home/.local/bin:$PATH" update-system --help >/dev/null
           HOME="$tmp_home" ./uninstall.sh
+
+      - name: Verify .deb and dist packaging (Linux)
+        if: runner.os == 'Linux'
+        run: |
           make dist
           dpkg-deb --info dist/update-system_*.deb
           dpkg-deb --contents dist/update-system_*.deb

@@ -1,5 +1,5 @@
 title: update-system
-description: Interactive Ubuntu/Debian updater for APT, Snap, and Antigravity
+description: Interactive Linux & macOS updater for APT, Snap, Homebrew, MAS, softwareupdate, and Antigravity (Windows coming soon)
 url: "https://saurav-sanjay.github.io"
 baseurl: "/update-system"
 
@@ -11,7 +11,7 @@ defaults:
         path: /docs/assets/social-preview.png
         width: 1280
         height: 640
-        alt: "update-system interactive terminal checklist preview"
+        alt: "update-system interactive terminal checklist preview for Linux and macOS"
 
 twitter:
   card: summary_large_image

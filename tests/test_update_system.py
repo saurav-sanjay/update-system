@@ -137,7 +137,18 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertTrue(args.apt_only)
         self.assertTrue(args.dry_run)
 
-        for bad_args in (["--apt-only", "--snap-only"], ["--antigravity-only", "--no-antigravity"]):
+        mac_args = self.mod.parse_args(["--brew-only", "--greedy", "--no-macos"])
+        self.assertTrue(mac_args.brew_only)
+        self.assertTrue(mac_args.greedy)
+        self.assertTrue(mac_args.no_macos)
+
+        for bad_args in (
+            ["--apt-only", "--snap-only"],
+            ["--apt-only", "--brew-only"],
+            ["--brew-only", "--mas-only"],
+            ["--macos-only", "--no-macos"],
+            ["--antigravity-only", "--no-antigravity"],
+        ):
             res = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), *bad_args],
                 capture_output=True,
@@ -447,7 +458,17 @@ class UpdateSystemTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 installed = prefix_dir / "update-system"
                 self.assertTrue(installed.is_file())
-                self.assertEqual(installed.read_text(encoding="utf-8").splitlines()[0], "#!/usr/bin/python3")
+                shebang = installed.read_text(encoding="utf-8").splitlines()[0]
+                self.assertTrue(shebang.startswith("#!"), shebang)
+                shebang_py = shebang[2:].strip()
+                if sys.platform.startswith("linux") and Path("/usr/bin/python3").is_file():
+                    sys_py_ok = subprocess.run(
+                        ["/usr/bin/python3", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"],
+                        check=False,
+                    ).returncode == 0
+                    if sys_py_ok:
+                        self.assertEqual(shebang_py, "/usr/bin/python3")
+                self.assertTrue(Path(shebang_py).is_file(), shebang_py)
                 self.assertIn(f"update-system {self.mod.__version__}", res.stdout)
 
                 # Running installed CLI must still succeed even with the incompatible shim first on PATH
@@ -498,6 +519,321 @@ class UpdateSystemTests(unittest.TestCase):
             subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extract_dir)], check=True)
             deb_bin = extract_dir / "usr" / "bin" / "update-system"
             self.assertEqual(deb_bin.read_text(encoding="utf-8").splitlines()[0], "#!/usr/bin/python3")
+
+    def test_brew_mas_and_softwareupdate_flows(self) -> None:
+        orig_run_cmd = self.mod.run_cmd
+        recorded_cmds: list[tuple[list[str], dict | None]] = []
+        recorded_root: list[list[str]] = []
+
+        def fake_run_cmd(cmd, *, capture=False, c_locale=False, extra_env=None):
+            recorded_cmds.append((list(cmd), extra_env))
+            if cmd[1:3] == ["outdated", "--json=v2"]:
+                payload = {
+                    "formulae": [
+                        {
+                            "name": "git",
+                            "installed_versions": ["2.47.0"],
+                            "current_version": "2.48.0",
+                            "pinned": False,
+                        },
+                        {
+                            "name": "openssl@3",
+                            "installed_versions": ["3.3.0"],
+                            "current_version": "3.4.0",
+                            "pinned": True,
+                        },
+                    ],
+                    "casks": [
+                        {
+                            "name": "iterm2",
+                            "installed_versions": ["3.5.10"],
+                            "current_version": "3.5.11",
+                            "auto_updates": True,
+                        }
+                    ],
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            if cmd[1:3] == ["list", "--cask"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="iterm2\nantigravity\n", stderr="")
+            if cmd[1:3] == ["autoremove", "-n"]:
+                stdout = "==> Would autoremove 2 unneeded formulae:\nlibfoo\nlibbar\n"
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            if cmd[1:3] == ["cleanup", "-n"]:
+                stdout = (
+                    "Would remove: /opt/homebrew/Cellar/git/2.47.0 (30MB)\n"
+                    "Would remove: /Users/dev/Library/Caches/Homebrew/git-2.47.0.tar.gz (10MB)\n"
+                    "==> This operation would free approximately 40MB of disk space.\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            if cmd[:2] == ["mas", "outdated"]:
+                stdout = (
+                    "497799835  Xcode (16.1 -> 16.2)\n"
+                    "803453959  Slack for Desktop (App Store) (4.40.0 -> 4.41.0)\n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            if cmd[:2] == ["softwareupdate", "-l"]:
+                stdout = (
+                    "Software Update Tool\n\n"
+                    "Finding available software\n"
+                    "Software Update found the following new or updated software:\n"
+                    "* Label: Command Line Tools for Xcode-16.2\n"
+                    "\tTitle: Command Line Tools for Xcode, Version: 16.2, Size: 748632KiB, Recommended: YES, \n"
+                    "* Label: macOS Sequoia 15.3.1-24D70\n"
+                    "\tTitle: macOS Sequoia 15.3.1, Version: 15.3.1, Size: 1712345KiB, Recommended: YES, Action: restart, \n"
+                )
+                return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        class RecordingRunner:
+            is_root = False
+
+            def ensure_sudo(self) -> None:
+                pass
+
+            def as_root(self, cmd, *, capture=False):
+                recorded_root.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        self.mod.run_cmd = fake_run_cmd
+        try:
+            failed: list[str] = []
+            brew_bin = "/opt/homebrew/bin/brew"
+            brew_updates, pinned = self.mod.get_brew_updates(brew_bin, greedy=True, failed_steps=failed)
+            self.assertEqual(failed, [])
+            self.assertEqual(pinned, ["openssl@3"])
+            self.assertEqual([(u.source, u.name, u.detail) for u in brew_updates], [
+                ("BREW", "git", ""),
+                ("CASK", "iterm2", "auto-updates"),
+            ])
+            self.assertIn("--greedy", recorded_cmds[0][0])
+            self.assertEqual(recorded_cmds[0][1], {"HOMEBREW_NO_AUTO_UPDATE": "1"})
+            self.assertTrue(self.mod.is_antigravity_managed_by_brew(brew_bin))
+
+            mas_updates = self.mod.get_mas_updates(failed)
+            self.assertEqual(
+                [(u.identifier, u.name, u.current, u.target) for u in mas_updates],
+                [
+                    ("803453959", "Slack for Desktop (App Store)", "4.40.0", "4.41.0"),
+                    ("497799835", "Xcode", "16.1", "16.2"),
+                ],
+            )
+
+            macos_updates = self.mod.get_macos_updates(failed)
+            self.assertEqual(len(macos_updates), 2)
+            self.assertFalse(macos_updates[0].requires_restart)
+            self.assertTrue(macos_updates[1].requires_restart)
+            self.assertTrue(self.mod.is_macos_os_upgrade(macos_updates[1]))
+            self.assertIn("restart", macos_updates[1].detail)
+
+            legacy_items = self.mod.parse_softwareupdate_list(
+                "* Safari15.0CatalinaAuto-15.0\n\tSafari (15.0), 102400K [recommended] [restart]\n"
+            )
+            self.assertEqual(len(legacy_items), 1)
+            self.assertEqual(legacy_items[0].name, "Safari")
+            self.assertTrue(legacy_items[0].requires_restart)
+
+            # Verify formatting handles empty current version cleanly
+            self.assertIn("15.3.1", self.mod.format_update_item(macos_updates[1]))
+            self.assertNotIn("-> 15.3.1", self.mod.format_update_item(macos_updates[1]))
+
+            cleanup = self.mod.get_cleanup_items(check_brew=True, brew_bin=brew_bin, failed_steps=failed)
+            self.assertEqual([c.kind for c in cleanup], ["brew_autoremove", "brew_clean"])
+            self.assertIn("2 unused formula", cleanup[0].label)
+            self.assertIn("2 item(s)", cleanup[1].label)
+            self.assertIn("40MB", cleanup[1].label)
+
+            # Install selected updates: brew/mas must NEVER use sudo; softwareupdate MUST use sudo.
+            recorded_cmds.clear()
+            recorded_root.clear()
+            selected = brew_updates + mas_updates + [macos_updates[1]]
+            restart_needed, macos_reboot = self.mod.install_selected_updates(
+                selected,
+                RecordingRunner(),
+                failed,
+                brew_bin=brew_bin,
+                greedy=True,
+                os_name="Darwin",
+            )
+            self.assertFalse(restart_needed)
+            self.assertTrue(macos_reboot)
+            self.assertEqual(failed, [])
+            non_root_cmds = [c for c, _ in recorded_cmds]
+            self.assertIn([brew_bin, "upgrade", "--formula", "git"], non_root_cmds)
+            self.assertIn([brew_bin, "upgrade", "--cask", "--greedy", "iterm2"], non_root_cmds)
+            self.assertIn(["mas", "upgrade", "803453959", "497799835"], non_root_cmds)
+            self.assertEqual(recorded_root, [["softwareupdate", "-i", "macOS Sequoia 15.3.1-24D70"]])
+
+            # Cleanup runs brew unprivileged
+            recorded_cmds.clear()
+            recorded_root.clear()
+            self.mod.run_selected_cleanup(cleanup, RecordingRunner(), failed, brew_bin=brew_bin)
+            self.assertEqual(recorded_root, [])
+            self.assertEqual(
+                [c for c, _ in recorded_cmds],
+                [[brew_bin, "autoremove"], [brew_bin, "cleanup"]],
+            )
+
+            self.assertTrue(self.mod.check_reboot_required(os_name="Darwin", macos_reboot_needed=True))
+            self.assertFalse(self.mod.check_reboot_required(os_name="Darwin", macos_reboot_needed=False))
+        finally:
+            self.mod.run_cmd = orig_run_cmd
+
+    def test_macos_antigravity_html_version_and_dmg_install(self) -> None:
+        sample_html = (
+            '<a href="https://storage.googleapis.com/antigravity-public/antigravity-hub/'
+            '2.42.0-6194469217894400/darwin-arm/Antigravity.dmg">Apple Silicon</a>'
+            '<a href="https://storage.googleapis.com/antigravity-public/antigravity-hub/'
+            '2.42.0-6194469217894400/darwin-x64/Antigravity.dmg">Intel</a>'
+        )
+        self.assertEqual(
+            self.mod.parse_antigravity_download_html(sample_html, "darwin-arm", artifact_name="Antigravity.dmg"),
+            (
+                "2.42.0",
+                "https://storage.googleapis.com/antigravity-public/antigravity-hub/"
+                "2.42.0-6194469217894400/darwin-arm/Antigravity.dmg",
+            ),
+        )
+        self.assertEqual(
+            self.mod.parse_antigravity_download_html(sample_html, "darwin-x64", artifact_name="Antigravity.dmg")[0],
+            "2.42.0",
+        )
+
+        sample_plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict><key>system-entities</key><array>'
+            '<dict><key>dev-entry</key><string>/dev/disk4</string></dict>'
+            '<dict><key>mount-point</key><string>/Volumes/Antigravity 2.42.0</string></dict>'
+            '</array></dict></plist>'
+        )
+        self.assertEqual(
+            self.mod.parse_hdiutil_mount_point(sample_plist),
+            Path("/Volumes/Antigravity 2.42.0"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            app_dir = tmp_path / "Antigravity.app"
+            build_synthetic_asar(app_dir / "Contents" / "Resources" / "app.asar", {"version": "2.41.1"})
+            self.assertEqual(self.mod.get_antigravity_version_for_dir(app_dir, os_name="Darwin"), "2.41.1")
+
+            # Info.plist fallback when app.asar is absent
+            plist_app = tmp_path / "Fallback.app"
+            (plist_app / "Contents").mkdir(parents=True)
+            (plist_app / "Contents" / "Info.plist").write_text(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<plist version="1.0"><dict>'
+                '<key>CFBundleShortVersionString</key><string>2.40.5</string>'
+                '</dict></plist>',
+                encoding="utf-8",
+            )
+            self.assertEqual(self.mod.get_antigravity_version_for_dir(plist_app, os_name="Darwin"), "2.40.5")
+
+            # Simulated DMG mount containing new Antigravity.app
+            mount_dir = tmp_path / "mount"
+            new_bundle = mount_dir / "Antigravity.app"
+            (new_bundle / "Contents" / "MacOS").mkdir(parents=True)
+            (new_bundle / "Contents" / "MacOS" / "Antigravity").write_text("new-app", encoding="utf-8")
+            (app_dir / "Contents" / "MacOS").mkdir(parents=True)
+            (app_dir / "Contents" / "MacOS" / "Antigravity").write_text("old-app", encoding="utf-8")
+
+            mount_plist = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<plist version="1.0"><dict><key>system-entities</key><array>'
+                f'<dict><key>mount-point</key><string>{mount_dir}</string></dict>'
+                '</array></dict></plist>'
+            )
+
+            detached: list[list[str]] = []
+            orig_run_cmd = self.mod.run_cmd
+            orig_download = self.mod.download_file
+            orig_running = self.mod.is_antigravity_running
+            orig_machine = self.mod.platform.machine
+
+            def fake_mac_run_cmd(cmd, *, capture=False, c_locale=False, extra_env=None):
+                if cmd[:2] == ["sysctl", "-n"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="1\n", stderr="")
+                if cmd[:2] == ["hdiutil", "attach"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=mount_plist, stderr="")
+                if cmd[:2] == ["hdiutil", "detach"]:
+                    detached.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[0] == "ditto":
+                    shutil.copytree(cmd[1], cmd[2], symlinks=True)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[0] == "xattr":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return orig_run_cmd(cmd, capture=capture, c_locale=c_locale, extra_env=extra_env)
+
+            class LocalUserRunner:
+                is_root = False
+
+                def ensure_sudo(self) -> None:
+                    raise AssertionError("sudo should not be requested for user-owned .app")
+
+                def as_root(self, cmd, *, capture=False):
+                    raise AssertionError(f"Unexpected sudo call: {cmd}")
+
+            self.mod.run_cmd = fake_mac_run_cmd
+            self.mod.download_file = lambda url, dest: bool(dest.write_bytes(b"dmg") or True)
+            self.mod.is_antigravity_running = lambda install_dir=None, os_name=None: True
+            self.mod.platform.machine = lambda: "x86_64"
+            failed: list[str] = []
+            try:
+                # Rosetta 2 detection returns darwin-arm
+                self.assertEqual(self.mod.get_antigravity_macos_arch(), "darwin-arm")
+
+                item = self.mod.UpdateItem(
+                    source="APP",
+                    name="antigravity",
+                    current="2.41.1",
+                    target="2.42.0",
+                    detail="dmg",
+                    download_url="https://example.test/Antigravity.dmg",
+                )
+                restart = self.mod.install_antigravity_macos_update(
+                    item, LocalUserRunner(), failed, install_dir=app_dir
+                )
+                self.assertTrue(restart)
+                self.assertEqual(failed, [])
+                self.assertEqual(
+                    (app_dir / "Contents" / "MacOS" / "Antigravity").read_text(encoding="utf-8"),
+                    "new-app",
+                )
+                self.assertFalse(app_dir.with_name(f"{app_dir.name}.bak").exists())
+                self.assertFalse(app_dir.with_name(f"{app_dir.name}.new").exists())
+                self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in detached))
+
+                # Rollback test: fail on 2nd mv (new -> install_dir) and confirm detach still runs
+                detached.clear()
+                (app_dir / "Contents" / "MacOS" / "Antigravity").write_text("keep-old", encoding="utf-8")
+                mv_calls = 0
+
+                def fake_fail_swap(cmd, *, capture=False, c_locale=False, extra_env=None):
+                    nonlocal mv_calls
+                    if cmd[0] == "mv":
+                        mv_calls += 1
+                        if mv_calls == 2:
+                            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
+                    return fake_mac_run_cmd(cmd, capture=capture, c_locale=c_locale, extra_env=extra_env)
+
+                self.mod.run_cmd = fake_fail_swap
+                self.mod.install_antigravity_macos_update(
+                    item, LocalUserRunner(), failed, install_dir=app_dir
+                )
+                self.assertIn("antigravity install", failed)
+                self.assertEqual(
+                    (app_dir / "Contents" / "MacOS" / "Antigravity").read_text(encoding="utf-8"),
+                    "keep-old",
+                )
+                self.assertFalse(app_dir.with_name(f"{app_dir.name}.new").exists())
+                self.assertTrue(any(c[:2] == ["hdiutil", "detach"] for c in detached))
+            finally:
+                self.mod.run_cmd = orig_run_cmd
+                self.mod.download_file = orig_download
+                self.mod.is_antigravity_running = orig_running
+                self.mod.platform.machine = orig_machine
 
 
 if __name__ == "__main__":

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-update-system - Interactive Ubuntu updater for APT system packages and Snap apps.
+update-system - Interactive system updater for Linux (APT, Snap) and macOS
+(Homebrew, Mac App Store, softwareupdate), plus optional Antigravity desktop updates.
 
-Lists available updates so you can pick individual APT packages and Snap apps
-via an interactive terminal checklist, confirms cleanup actions (autoremove,
-APT cache clean, old disabled Snap revisions), and reports reboot status.
+Lists available updates so you can pick individual packages and apps via an
+interactive terminal checklist, confirms cleanup actions, and reports reboot
+status.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import select
 import shutil
@@ -31,7 +33,7 @@ import urllib.request
 
 T = TypeVar("T")
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
 REBOOT_REQUIRED_FILE = Path("/var/run/reboot-required")
@@ -42,6 +44,11 @@ ANTIGRAVITY_DIR = Path(os.environ.get("ANTIGRAVITY_DIR", "/opt/antigravity"))
 ANTIGRAVITY_ASAR = ANTIGRAVITY_DIR / "resources" / "app.asar"
 ANTIGRAVITY_EXEC_NAMES = ("antigravity", "antigravity-app")
 ANTIGRAVITY_DOWNLOAD_PAGE = "https://antigravity.google/download"
+BREW_FALLBACK_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+
+
+def get_os_name() -> str:
+    return platform.system()
 
 
 class Ansi:
@@ -65,18 +72,20 @@ C = Ansi()
 
 @dataclass(frozen=True)
 class UpdateItem:
-    source: str  # "APT", "SNAP", or "APP"
+    source: str  # "APT", "SNAP", "APP", "BREW", "CASK", "MAS", or "MACOS"
     name: str
     current: str
     target: str
     detail: str = ""
     auto_installed: bool = False
     download_url: str = ""
+    identifier: str = ""
+    requires_restart: bool = False
 
 
 @dataclass(frozen=True)
 class CleanupItem:
-    kind: str  # "apt_autoremove", "apt_clean", "snap_remove"
+    kind: str  # "apt_autoremove", "apt_clean", "snap_remove", "brew_autoremove", "brew_clean"
     label: str
     target: str = ""
     revision: str = ""
@@ -126,10 +135,13 @@ def run_cmd(
     *,
     capture: bool = False,
     c_locale: bool = False,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     if c_locale:
         env["LC_ALL"] = "C"
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         list(cmd),
         env=env,
@@ -482,10 +494,259 @@ def get_snap_updates(
     return items
 
 
+def find_brew_bin() -> str | None:
+    found = shutil.which("brew")
+    if found:
+        return found
+    for candidate in BREW_FALLBACK_PATHS:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def brew_refresh_index(brew_bin: str, failed_steps: list[str]) -> bool:
+    log_header("Checking Homebrew Updates")
+    log_info("Refreshing Homebrew metadata...")
+    res = run_cmd([brew_bin, "update"])
+    if res.returncode != 0:
+        log_err("brew update failed; skipping Homebrew checks.")
+        failed_steps.append("brew update")
+        return False
+    return True
+
+
+def _format_brew_installed_version(raw: object) -> str:
+    if isinstance(raw, list):
+        return ", ".join(str(v) for v in raw if v) or "?"
+    if raw:
+        return str(raw)
+    return "?"
+
+
+def get_brew_updates(
+    brew_bin: str,
+    *,
+    greedy: bool = False,
+    failed_steps: list[str],
+) -> tuple[list[UpdateItem], list[str]]:
+    cmd = [brew_bin, "outdated", "--json=v2"]
+    if greedy:
+        cmd.append("--greedy")
+    res = run_cmd(
+        cmd,
+        capture=True,
+        c_locale=True,
+        extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+    )
+    if res.returncode != 0:
+        log_err("Failed to inspect available Homebrew updates.")
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        failed_steps.append("brew outdated")
+        return [], []
+
+    try:
+        data = json.loads(res.stdout or "{}")
+    except ValueError as exc:
+        log_err(f"Failed to parse Homebrew JSON output: {exc}")
+        failed_steps.append("brew outdated")
+        return [], []
+
+    items: list[UpdateItem] = []
+    pinned: list[str] = []
+
+    for entry in data.get("formulae", []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            continue
+        if entry.get("pinned"):
+            pinned.append(name)
+            continue
+        cur_ver = _format_brew_installed_version(entry.get("installed_versions"))
+        new_ver = str(entry.get("current_version") or "?")
+        items.append(
+            UpdateItem(
+                source="BREW",
+                name=name,
+                current=cur_ver,
+                target=new_ver,
+            )
+        )
+
+    for entry in data.get("casks", []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            continue
+        cur_ver = _format_brew_installed_version(entry.get("installed_versions"))
+        new_ver = str(entry.get("current_version") or "?")
+        detail = "auto-updates" if entry.get("auto_updates") else ""
+        items.append(
+            UpdateItem(
+                source="CASK",
+                name=name,
+                current=cur_ver,
+                target=new_ver,
+                detail=detail,
+            )
+        )
+
+    items.sort(key=lambda it: (0 if it.source == "BREW" else 1, it.name.lower()))
+    pinned.sort(key=str.lower)
+    return items, pinned
+
+
+def is_antigravity_managed_by_brew(brew_bin: str | None) -> bool:
+    if not brew_bin:
+        return False
+    res = run_cmd(
+        [brew_bin, "list", "--cask"],
+        capture=True,
+        c_locale=True,
+        extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+    )
+    if res.returncode != 0:
+        return False
+    casks = {line.strip().lower() for line in res.stdout.splitlines() if line.strip()}
+    return "antigravity" in casks
+
+
+MAS_OUTDATED_RE = re.compile(r"^\s*(\d+)\s+(.+?)\s+\(([^)\s]+)\s+->\s+([^)\s]+)\)\s*$")
+
+
+def get_mas_updates(failed_steps: list[str]) -> list[UpdateItem]:
+    res = run_cmd(["mas", "outdated"], capture=True, c_locale=True)
+    if res.returncode != 0:
+        log_err("Failed to inspect available Mac App Store updates.")
+        combined = f"{res.stdout}\n{res.stderr}".strip()
+        if combined:
+            print(combined, file=sys.stderr)
+        failed_steps.append("mas outdated")
+        return []
+
+    items: list[UpdateItem] = []
+    for line in res.stdout.splitlines():
+        match = MAS_OUTDATED_RE.match(line)
+        if not match:
+            continue
+        app_id, app_name, cur_ver, new_ver = match.groups()
+        items.append(
+            UpdateItem(
+                source="MAS",
+                name=app_name.strip(),
+                current=cur_ver,
+                target=new_ver,
+                identifier=app_id,
+            )
+        )
+    items.sort(key=lambda it: it.name.lower())
+    return items
+
+
+def parse_softwareupdate_list(output: str) -> list[UpdateItem]:
+    items: list[UpdateItem] = []
+    lines = output.splitlines()
+    idx = 0
+    while idx < len(lines):
+        raw = lines[idx]
+        stripped = raw.strip()
+        if not stripped.startswith("*"):
+            idx += 1
+            continue
+
+        body = stripped[1:].strip()
+        label = ""
+        meta = ""
+        if body.startswith("Label:"):
+            label = body[len("Label:") :].strip()
+            if idx + 1 < len(lines) and lines[idx + 1].startswith(("\t", " ")):
+                meta = lines[idx + 1].strip()
+                idx += 1
+        else:
+            label = body
+            if idx + 1 < len(lines) and lines[idx + 1].startswith(("\t", " ")):
+                meta = lines[idx + 1].strip()
+                idx += 1
+
+        if not label:
+            idx += 1
+            continue
+
+        title = label
+        version = ""
+        size = ""
+        requires_restart = False
+
+        if "Title:" in meta:
+            title_m = re.search(r"Title:\s*([^,]+)", meta)
+            if title_m:
+                title = title_m.group(1).strip()
+            ver_m = re.search(r"Version:\s*([^,]+)", meta)
+            if ver_m:
+                version = ver_m.group(1).strip()
+            size_m = re.search(r"Size:\s*([^,]+)", meta)
+            if size_m:
+                size = size_m.group(1).strip()
+            if re.search(r"Action:\s*restart\b", meta, flags=re.IGNORECASE):
+                requires_restart = True
+        elif meta:
+            legacy_m = re.match(r"^(.+?)\s+\(([^)]+)\)(?:,\s*(\S+))?", meta)
+            if legacy_m:
+                title = legacy_m.group(1).strip()
+                version = legacy_m.group(2).strip()
+                if legacy_m.group(3):
+                    size = legacy_m.group(3).strip().rstrip(",")
+            if "[restart]" in meta.lower():
+                requires_restart = True
+
+        details: list[str] = []
+        if size:
+            details.append(size)
+        if requires_restart:
+            details.append("restart")
+
+        items.append(
+            UpdateItem(
+                source="MACOS",
+                name=title,
+                current="",
+                target=version or "update",
+                detail=", ".join(details),
+                identifier=label,
+                requires_restart=requires_restart,
+            )
+        )
+        idx += 1
+
+    return items
+
+
+def is_macos_os_upgrade(item: UpdateItem) -> bool:
+    return item.name.lower().startswith("macos ") or item.identifier.lower().startswith("macos ")
+
+
+def get_macos_updates(failed_steps: list[str]) -> list[UpdateItem]:
+    res = run_cmd(["softwareupdate", "-l"], capture=True, c_locale=True)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if "No new software available" in combined:
+        return []
+    if res.returncode != 0:
+        log_err("Failed to inspect available macOS system updates.")
+        if combined.strip():
+            print(combined.strip(), file=sys.stderr)
+        failed_steps.append("softwareupdate -l")
+        return []
+    return parse_softwareupdate_list(combined)
+
+
 def format_update_item(item: UpdateItem) -> str:
-    tag = f"[{item.source}]".ljust(6)
+    tag = f"[{item.source}]".ljust(7)
     size_note = f" [{item.detail}]" if item.detail else ""
-    return f"{tag} {item.name:<28} {item.current} -> {item.target}{size_note}"
+    ver_str = f"{item.current} -> {item.target}" if item.current else item.target
+    return f"{tag} {item.name:<28} {ver_str}{size_note}"
 
 
 def parse_version_tuple(version: str) -> tuple[int, ...]:
@@ -516,6 +777,42 @@ def get_antigravity_installed_version(asar_path: Path = ANTIGRAVITY_ASAR) -> str
         return None
 
 
+def find_antigravity_install_dir(os_name: str | None = None) -> Path | None:
+    os_name = os_name or get_os_name()
+    env_override = os.environ.get("ANTIGRAVITY_DIR")
+    if env_override:
+        candidate = Path(env_override)
+        return candidate if candidate.exists() else None
+    if os_name == "Darwin":
+        for candidate in (
+            Path("/Applications/Antigravity.app"),
+            Path.home() / "Applications" / "Antigravity.app",
+        ):
+            if candidate.is_dir():
+                return candidate
+        return None
+    linux_dir = Path("/opt/antigravity")
+    return linux_dir if (linux_dir / "resources" / "app.asar").is_file() else None
+
+
+def get_antigravity_version_for_dir(install_dir: Path, os_name: str | None = None) -> str | None:
+    os_name = os_name or get_os_name()
+    if os_name == "Darwin" or install_dir.suffix == ".app":
+        version = get_antigravity_installed_version(install_dir / "Contents" / "Resources" / "app.asar")
+        if version:
+            return version
+        info_plist = install_dir / "Contents" / "Info.plist"
+        if info_plist.is_file():
+            try:
+                plist_data = plistlib.loads(info_plist.read_bytes())
+                ver = plist_data.get("CFBundleShortVersionString")
+                return str(ver) if ver else None
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                return None
+        return None
+    return get_antigravity_installed_version(install_dir / "resources" / "app.asar")
+
+
 def get_antigravity_linux_arch() -> str | None:
     machine = platform.machine().lower()
     if machine in ("x86_64", "amd64"):
@@ -525,10 +822,34 @@ def get_antigravity_linux_arch() -> str | None:
     return None
 
 
-def parse_antigravity_download_html(html: str, arch: str) -> tuple[str, str] | None:
+def get_antigravity_macos_arch() -> str | None:
+    machine = platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        return "darwin-arm"
+    if machine in ("x86_64", "amd64"):
+        # Detect Apple Silicon running Intel Python under Rosetta 2.
+        res = run_cmd(["sysctl", "-n", "hw.optional.arm64"], capture=True)
+        if res.returncode == 0 and res.stdout.strip() == "1":
+            return "darwin-arm"
+        return "darwin-x64"
+    return None
+
+
+def get_antigravity_arch(os_name: str | None = None) -> tuple[str | None, str]:
+    os_name = os_name or get_os_name()
+    if os_name == "Darwin":
+        return get_antigravity_macos_arch(), "Antigravity.dmg"
+    return get_antigravity_linux_arch(), "Antigravity.tar.gz"
+
+
+def parse_antigravity_download_html(
+    html: str,
+    arch: str,
+    artifact_name: str = "Antigravity.tar.gz",
+) -> tuple[str, str] | None:
     pattern = re.compile(
         rf"https://storage\.googleapis\.com/antigravity-public/antigravity-hub/"
-        rf"(\d+(?:\.\d+)+)-[^/\"'<>]+/{re.escape(arch)}/Antigravity\.tar\.gz"
+        rf"(\d+(?:\.\d+)+)-[^/\"'<>]+/{re.escape(arch)}/{re.escape(artifact_name)}"
     )
     match = pattern.search(html)
     if not match:
@@ -536,14 +857,25 @@ def parse_antigravity_download_html(html: str, arch: str) -> tuple[str, str] | N
     return match.group(1), match.group(0)
 
 
-def get_antigravity_update(failed_steps: list[str]) -> UpdateItem | None:
-    installed = get_antigravity_installed_version()
+def get_antigravity_update(
+    failed_steps: list[str],
+    *,
+    install_dir: Path | None = None,
+    os_name: str | None = None,
+) -> UpdateItem | None:
+    os_name = os_name or get_os_name()
+    if install_dir is None:
+        install_dir = find_antigravity_install_dir(os_name)
+    if install_dir is None:
+        return None
+
+    installed = get_antigravity_version_for_dir(install_dir, os_name=os_name)
     if not installed:
         return None
 
-    arch = get_antigravity_linux_arch()
+    arch, artifact_name = get_antigravity_arch(os_name)
     if not arch:
-        log_warn(f"Unsupported architecture for Antigravity tarball: {platform.machine()}")
+        log_warn(f"Unsupported architecture for Antigravity download: {platform.machine()}")
         return None
 
     try:
@@ -558,7 +890,7 @@ def get_antigravity_update(failed_steps: list[str]) -> UpdateItem | None:
         failed_steps.append("antigravity update check")
         return None
 
-    parsed = parse_antigravity_download_html(html, arch)
+    parsed = parse_antigravity_download_html(html, arch, artifact_name=artifact_name)
     if not parsed:
         log_warn("Could not find Antigravity download URL on download page.")
         failed_steps.append("antigravity update check")
@@ -573,7 +905,7 @@ def get_antigravity_update(failed_steps: list[str]) -> UpdateItem | None:
         name="antigravity",
         current=installed,
         target=latest_ver,
-        detail="tarball",
+        detail="dmg" if os_name == "Darwin" else "tarball",
         download_url=download_url,
     )
 
@@ -626,10 +958,154 @@ def find_antigravity_root(staging_dir: Path) -> Path | None:
     return None
 
 
-def is_antigravity_running() -> bool:
-    pattern = f"^{re.escape(str(ANTIGRAVITY_DIR))}/({'|'.join(ANTIGRAVITY_EXEC_NAMES)})([[:space:]]|$)"
+def is_antigravity_running(
+    install_dir: Path | None = None,
+    os_name: str | None = None,
+) -> bool:
+    os_name = os_name or get_os_name()
+    target_dir = install_dir if install_dir is not None else ANTIGRAVITY_DIR
+    if os_name == "Darwin":
+        pattern = f"^{re.escape(str(target_dir))}/Contents/MacOS/"
+    else:
+        pattern = f"^{re.escape(str(target_dir))}/({'|'.join(ANTIGRAVITY_EXEC_NAMES)})([[:space:]]|$)"
     res = run_cmd(["pgrep", "-f", pattern], capture=True)
     return res.returncode == 0
+
+
+def parse_hdiutil_mount_point(plist_xml: str | bytes) -> Path | None:
+    try:
+        raw = plist_xml.encode("utf-8") if isinstance(plist_xml, str) else plist_xml
+        data = plistlib.loads(raw)
+    except (ValueError, plistlib.InvalidFileException):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for entity in data.get("system-entities", []):
+        if isinstance(entity, dict) and entity.get("mount-point"):
+            return Path(str(entity["mount-point"]))
+    return None
+
+
+def find_macos_app_bundle(mount_point: Path) -> Path | None:
+    preferred = mount_point / "Antigravity.app"
+    if preferred.is_dir():
+        return preferred
+    candidates = [
+        p
+        for p in mount_point.iterdir()
+        if p.is_dir()
+        and p.suffix == ".app"
+        and ((p / "Contents" / "Resources" / "app.asar").is_file() or (p / "Contents" / "Info.plist").is_file())
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def install_antigravity_macos_update(
+    item: UpdateItem,
+    runner: Runner,
+    failed_steps: list[str],
+    *,
+    install_dir: Path,
+) -> bool:
+    """Install updated Antigravity.dmg into /Applications/Antigravity.app. Returns True if restart is needed."""
+    log_header(f"Updating Antigravity ({item.current} -> {item.target})")
+
+    if not item.download_url:
+        log_err("Missing Antigravity download URL.")
+        failed_steps.append("antigravity update")
+        return False
+
+    orig_stat = install_dir.stat()
+    needs_root = not runner.is_root and (
+        orig_stat.st_uid != os.geteuid() or not os.access(install_dir.parent, os.W_OK)
+    )
+
+    def run_priv(cmd: Sequence[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+        if needs_root:
+            return runner.as_root(cmd, capture=capture)
+        return run_cmd(cmd, capture=capture)
+
+    if needs_root:
+        runner.ensure_sudo()
+
+    new_dir = install_dir.with_name(f"{install_dir.name}.new")
+    bak_dir = install_dir.with_name(f"{install_dir.name}.bak")
+
+    with tempfile.TemporaryDirectory(prefix="antigravity-update-") as tmp:
+        tmp_path = Path(tmp)
+        dmg_path = tmp_path / "Antigravity.dmg"
+
+        log_info(f"Downloading Antigravity {item.target}...")
+        if not download_file(item.download_url, dmg_path):
+            log_err("Failed to download Antigravity DMG.")
+            failed_steps.append("antigravity download")
+            return False
+
+        log_info("Mounting disk image...")
+        attach = run_cmd(
+            ["hdiutil", "attach", "-nobrowse", "-readonly", "-plist", str(dmg_path)],
+            capture=True,
+        )
+        if attach.returncode != 0:
+            log_err("Failed to mount Antigravity DMG.")
+            if attach.stderr.strip():
+                print(attach.stderr.strip(), file=sys.stderr)
+            failed_steps.append("antigravity mount")
+            return False
+
+        mount_point = parse_hdiutil_mount_point(attach.stdout)
+        if not mount_point:
+            log_err("Could not determine mounted DMG volume path.")
+            failed_steps.append("antigravity mount")
+            return False
+
+        try:
+            src_app = find_macos_app_bundle(mount_point)
+            if not src_app:
+                log_err("Mounted DMG does not contain Antigravity.app.")
+                failed_steps.append("antigravity extract")
+                return False
+
+            log_info(f"Installing to {install_dir}...")
+            run_priv(["rm", "-rf", str(new_dir), str(bak_dir)])
+            if run_priv(["ditto", str(src_app), str(new_dir)]).returncode != 0:
+                log_err(f"Failed to copy {src_app} to {new_dir}.")
+                run_priv(["rm", "-rf", str(new_dir)])
+                failed_steps.append("antigravity install")
+                return False
+
+            if shutil.which("xattr"):
+                run_priv(["xattr", "-dr", "com.apple.quarantine", str(new_dir)], capture=True)
+
+            if needs_root or runner.is_root:
+                run_priv(["chown", "-R", f"{orig_stat.st_uid}:{orig_stat.st_gid}", str(new_dir)])
+
+            if run_priv(["mv", str(install_dir), str(bak_dir)]).returncode != 0:
+                log_err(f"Failed to move {install_dir} aside.")
+                run_priv(["rm", "-rf", str(new_dir)])
+                failed_steps.append("antigravity install")
+                return False
+
+            if run_priv(["mv", str(new_dir), str(install_dir)]).returncode != 0:
+                log_err(f"Failed to move {new_dir} into place; rolling back.")
+                run_priv(["mv", str(bak_dir), str(install_dir)])
+                run_priv(["rm", "-rf", str(new_dir)])
+                failed_steps.append("antigravity install")
+                return False
+
+            run_priv(["rm", "-rf", str(bak_dir)])
+        finally:
+            detach = run_cmd(["hdiutil", "detach", str(mount_point), "-quiet"], capture=True)
+            if detach.returncode != 0:
+                run_cmd(["hdiutil", "detach", str(mount_point), "-force", "-quiet"], capture=True)
+
+    log_ok(f"Antigravity updated to {item.target}.")
+    if is_antigravity_running(install_dir=install_dir, os_name="Darwin"):
+        log_warn(f"Antigravity is currently running; close and reopen it to launch {item.target}.")
+        return True
+    return False
 
 
 def install_antigravity_update(
@@ -723,11 +1199,22 @@ def install_selected_updates(
     selected: Sequence[UpdateItem],
     runner: Runner,
     failed_steps: list[str],
-) -> bool:
+    *,
+    brew_bin: str | None = None,
+    greedy: bool = False,
+    antigravity_dir: Path | None = None,
+    os_name: str | None = None,
+) -> tuple[bool, bool]:
+    os_name = os_name or get_os_name()
     apt_items = [it for it in selected if it.source == "APT"]
     snap_items = [it for it in selected if it.source == "SNAP"]
+    brew_items = [it for it in selected if it.source == "BREW"]
+    cask_items = [it for it in selected if it.source == "CASK"]
+    mas_items = [it for it in selected if it.source == "MAS"]
+    macos_items = [it for it in selected if it.source == "MACOS"]
     app_items = [it for it in selected if it.source == "APP"]
     app_restart_needed = False
+    macos_reboot_needed = False
 
     if apt_items:
         log_header(f"Updating {len(apt_items)} Selected APT Package(s)")
@@ -756,18 +1243,88 @@ def install_selected_updates(
         else:
             log_ok("Selected Snap apps updated.")
 
+    if brew_items and brew_bin:
+        log_header(f"Updating {len(brew_items)} Selected Homebrew Formula(e)")
+        formulae = [it.name for it in brew_items]
+        res = run_cmd(
+            [brew_bin, "upgrade", "--formula", *formulae],
+            extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+        )
+        if res.returncode != 0:
+            log_err("Homebrew formula upgrade failed.")
+            failed_steps.append("brew upgrade --formula")
+        else:
+            log_ok("Selected Homebrew formulae updated.")
+
+    if cask_items and brew_bin:
+        log_header(f"Updating {len(cask_items)} Selected Homebrew Cask(s)")
+        casks = [it.name for it in cask_items]
+        cmd = [brew_bin, "upgrade", "--cask"]
+        if greedy:
+            cmd.append("--greedy")
+        cmd.extend(casks)
+        res = run_cmd(cmd, extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"})
+        if res.returncode != 0:
+            log_err("Homebrew cask upgrade failed.")
+            failed_steps.append("brew upgrade --cask")
+        else:
+            log_ok("Selected Homebrew casks updated.")
+
+    if mas_items:
+        log_header(f"Updating {len(mas_items)} Selected Mac App Store App(s)")
+        ids = [it.identifier for it in mas_items if it.identifier]
+        res = run_cmd(["mas", "upgrade", *ids])
+        if res.returncode != 0:
+            log_err("Mac App Store upgrade failed.")
+            failed_steps.append("mas upgrade")
+        else:
+            log_ok("Selected Mac App Store apps updated.")
+
+    if macos_items:
+        log_header(f"Installing {len(macos_items)} Selected macOS Update(s)")
+        if any(is_macos_os_upgrade(it) for it in macos_items):
+            log_warn(
+                "One or more selected items is a macOS system upgrade. On Apple Silicon Macs, "
+                "softwareupdate may prompt interactively for a Volume Owner password (or require "
+                "System Settings > General > Software Update)."
+            )
+        labels = [it.identifier for it in macos_items if it.identifier]
+        res = runner.as_root(["softwareupdate", "-i", *labels])
+        if res.returncode != 0:
+            log_err("macOS softwareupdate failed.")
+            failed_steps.append("softwareupdate -i")
+        else:
+            log_ok("Selected macOS updates installed.")
+            if any(it.requires_restart for it in macos_items):
+                macos_reboot_needed = True
+
     for app_item in app_items:
         if app_item.name == "antigravity":
-            if install_antigravity_update(app_item, runner, failed_steps):
-                app_restart_needed = True
+            target_dir = antigravity_dir if antigravity_dir is not None else find_antigravity_install_dir(os_name)
+            if os_name == "Darwin":
+                if target_dir is None:
+                    log_err("Antigravity.app directory not found.")
+                    failed_steps.append("antigravity install")
+                elif install_antigravity_macos_update(app_item, runner, failed_steps, install_dir=target_dir):
+                    app_restart_needed = True
+            else:
+                if install_antigravity_update(
+                    app_item,
+                    runner,
+                    failed_steps,
+                    install_dir=target_dir or ANTIGRAVITY_DIR,
+                ):
+                    app_restart_needed = True
 
-    return app_restart_needed
+    return app_restart_needed, macos_reboot_needed
 
 
 def get_cleanup_items(
     *,
-    check_apt: bool,
-    check_snap: bool,
+    check_apt: bool = False,
+    check_snap: bool = False,
+    check_brew: bool = False,
+    brew_bin: str | None = None,
     failed_steps: list[str],
 ) -> list[CleanupItem]:
     items: list[CleanupItem] = []
@@ -831,6 +1388,55 @@ def get_cleanup_items(
                         )
                     )
 
+    if check_brew and brew_bin:
+        auto_res = run_cmd(
+            [brew_bin, "autoremove", "-n"],
+            capture=True,
+            c_locale=True,
+            extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+        )
+        if auto_res.returncode == 0:
+            pkgs = [
+                line.strip()
+                for line in auto_res.stdout.splitlines()
+                if line.strip()
+                and not line.lstrip().startswith(("==>", "Warning:", "Error:", "Nothing "))
+            ]
+            if pkgs:
+                preview = ", ".join(pkgs[:3])
+                if len(pkgs) > 3:
+                    preview += f", +{len(pkgs) - 3} more"
+                items.append(
+                    CleanupItem(
+                        kind="brew_autoremove",
+                        label=f"[BREW]  Autoremove {len(pkgs)} unused formula(e) ({preview})",
+                    )
+                )
+
+        clean_res = run_cmd(
+            [brew_bin, "cleanup", "-n"],
+            capture=True,
+            c_locale=True,
+            extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"},
+        )
+        if clean_res.returncode == 0:
+            would_remove = sum(
+                1 for line in clean_res.stdout.splitlines() if line.lstrip().startswith("Would remove:")
+            )
+            size_match = re.search(
+                r"free approximately\s+([^.\n]+)",
+                clean_res.stdout,
+                flags=re.IGNORECASE,
+            )
+            if would_remove > 0:
+                size_note = f", ~{size_match.group(1).strip()}" if size_match else ""
+                items.append(
+                    CleanupItem(
+                        kind="brew_clean",
+                        label=f"[BREW]  Clean old versions & cache ({would_remove} item(s){size_note})",
+                    )
+                )
+
     return items
 
 
@@ -838,6 +1444,8 @@ def run_selected_cleanup(
     selected: Sequence[CleanupItem],
     runner: Runner,
     failed_steps: list[str],
+    *,
+    brew_bin: str | None = None,
 ) -> None:
     if not selected:
         log_info("No cleanup tasks selected.")
@@ -865,10 +1473,33 @@ def run_selected_cleanup(
             if res.returncode != 0:
                 log_warn(f"Failed to remove {item.target} (rev {item.revision}).")
                 failed_steps.append(f"snap remove {item.target} rev {item.revision}")
+        elif item.kind == "brew_autoremove" and brew_bin:
+            log_info("Removing unused Homebrew formulae...")
+            res = run_cmd([brew_bin, "autoremove"], extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"})
+            if res.returncode != 0:
+                log_err("brew autoremove failed.")
+                failed_steps.append("brew autoremove")
+        elif item.kind == "brew_clean" and brew_bin:
+            log_info("Cleaning old Homebrew versions and cache...")
+            res = run_cmd([brew_bin, "cleanup"], extra_env={"HOMEBREW_NO_AUTO_UPDATE": "1"})
+            if res.returncode != 0:
+                log_err("brew cleanup failed.")
+                failed_steps.append("brew cleanup")
 
 
-def check_reboot_required() -> bool:
+def check_reboot_required(
+    *,
+    os_name: str | None = None,
+    macos_reboot_needed: bool = False,
+) -> bool:
+    os_name = os_name or get_os_name()
     log_header("Reboot Status")
+    if os_name == "Darwin":
+        if macos_reboot_needed:
+            log_warn("System restart is REQUIRED to complete macOS updates.")
+            return True
+        log_ok("No reboot required.")
+        return False
     if REBOOT_REQUIRED_FILE.is_file():
         log_warn("System restart is REQUIRED to complete updates.")
         if REBOOT_PKGS_FILE.is_file() and REBOOT_PKGS_FILE.stat().st_size > 0:
@@ -892,7 +1523,9 @@ def print_summary(
     failed_steps: Sequence[str],
     reboot_required: bool,
     app_restart_needed: bool = False,
+    os_name: str | None = None,
 ) -> None:
+    os_name = os_name or get_os_name()
     log_header("Summary")
     mins, secs = divmod(int(elapsed_sec), 60)
     print(f"Elapsed time: {mins}m {secs}s")
@@ -913,15 +1546,25 @@ def print_summary(
         )
 
     if reboot_required:
-        print(f"{C.bold}{C.yellow}Action needed:{C.reset} Reboot your system when ready ({C.bold}sudo reboot{C.reset}).")
+        if os_name == "Darwin":
+            print(
+                f"{C.bold}{C.yellow}Action needed:{C.reset} Restart your Mac when ready "
+                f"(Apple menu > Restart, or {C.bold}sudo shutdown -r now{C.reset})."
+            )
+        else:
+            print(
+                f"{C.bold}{C.yellow}Action needed:{C.reset} Reboot your system when ready "
+                f"({C.bold}sudo reboot{C.reset})."
+            )
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="update-system",
         description=(
-            "Interactively select which APT packages, Snap applications, and desktop apps "
-            "(Antigravity) to update, choose cleanup tasks, and check reboot status."
+            "Interactively select which system packages and apps to update "
+            "(APT/Snap on Linux; Homebrew/MAS/softwareupdate on macOS; plus Antigravity), "
+            "choose cleanup tasks, and check reboot status."
         ),
     )
     parser.add_argument(
@@ -942,25 +1585,48 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         "-n",
         "--dry-run",
         action="store_true",
-        help="Refresh APT index and list available updates and cleanup tasks without applying changes",
+        help="Refresh package indexes and list available updates and cleanup tasks without applying changes",
     )
     parser.add_argument(
         "--no-clean",
         action="store_true",
-        help="Skip cleanup checks (autoremove, APT cache clean, old Snap revisions)",
+        help="Skip cleanup checks (autoremove, cache clean, old Snap revisions)",
     )
     parser.add_argument(
         "--no-antigravity",
         action="store_true",
         help="Skip checking or updating Antigravity even if installed",
     )
+    parser.add_argument(
+        "--greedy",
+        action="store_true",
+        help="Include auto-updating and :latest Homebrew casks (macOS)",
+    )
+    parser.add_argument(
+        "--no-macos",
+        action="store_true",
+        help="Skip checking or installing macOS softwareupdate system updates",
+    )
     scope = parser.add_mutually_exclusive_group()
-    scope.add_argument("--apt-only", action="store_true", help="Only check/update/clean APT packages")
-    scope.add_argument("--snap-only", action="store_true", help="Only check/update/clean Snap applications")
+    scope.add_argument("--apt-only", action="store_true", help="Only check/update/clean APT packages (Linux)")
+    scope.add_argument("--snap-only", action="store_true", help="Only check/update/clean Snap applications (Linux)")
+    scope.add_argument(
+        "--brew-only",
+        action="store_true",
+        help="Only check/update/clean Homebrew formulae and casks (macOS)",
+    )
+    scope.add_argument("--mas-only", action="store_true", help="Only check/update Mac App Store apps (macOS)")
+    scope.add_argument(
+        "--macos-only",
+        action="store_true",
+        help="Only check/update macOS system updates via softwareupdate (macOS)",
+    )
     scope.add_argument("--antigravity-only", action="store_true", help="Only check/update Antigravity")
     args = parser.parse_args(argv)
     if args.antigravity_only and args.no_antigravity:
         parser.error("Cannot combine --antigravity-only and --no-antigravity.")
+    if args.macos_only and args.no_macos:
+        parser.error("Cannot combine --macos-only and --no-macos.")
     return args
 
 
@@ -969,29 +1635,91 @@ def main(argv: Sequence[str]) -> int:
     start_time = time.monotonic()
     runner = Runner()
     failed_steps: list[str] = []
+    os_name = get_os_name()
+    is_macos = os_name == "Darwin"
 
-    run_apt = not (args.snap_only or args.antigravity_only)
-    run_snap = not (args.apt_only or args.antigravity_only)
-    run_antigravity = not (args.apt_only or args.snap_only or args.no_antigravity)
+    scoped_only = any(
+        (
+            args.apt_only,
+            args.snap_only,
+            args.brew_only,
+            args.mas_only,
+            args.macos_only,
+            args.antigravity_only,
+        )
+    )
+
+    run_apt = (not is_macos) and (args.apt_only or not scoped_only)
+    run_snap = (not is_macos) and (args.snap_only or not scoped_only)
+    run_brew = is_macos and (args.brew_only or not scoped_only)
+    run_mas = is_macos and (args.mas_only or not scoped_only)
+    run_macos = is_macos and (not args.no_macos) and (args.macos_only or not scoped_only)
+    run_antigravity = (not args.no_antigravity) and (args.antigravity_only or not scoped_only)
+
+    if is_macos and args.apt_only:
+        log_warn("APT is only supported on Linux; skipping.")
+    if is_macos and args.snap_only:
+        log_warn("Snap is only supported on Linux; skipping.")
+    if (not is_macos) and args.brew_only:
+        log_warn("Homebrew support in update-system is scoped to macOS; skipping.")
+    if (not is_macos) and args.mas_only:
+        log_warn("Mac App Store (mas) is only supported on macOS; skipping.")
+    if (not is_macos) and args.macos_only:
+        log_warn("macOS softwareupdate is only supported on macOS; skipping.")
 
     has_apt = bool(shutil.which("apt-get")) if run_apt else False
     has_snap = bool(shutil.which("snap")) if run_snap else False
-    has_antigravity = ANTIGRAVITY_ASAR.is_file() if run_antigravity else False
+    brew_bin = find_brew_bin() if (run_brew or (is_macos and run_antigravity)) else None
+    has_brew = bool(brew_bin) if run_brew else False
+    has_mas = bool(shutil.which("mas")) if run_mas else False
+    has_macos = bool(shutil.which("softwareupdate")) if run_macos else False
+
+    antigravity_dir = find_antigravity_install_dir(os_name) if run_antigravity else None
+    has_antigravity = False
+    agy_brew_managed = False
+    if run_antigravity and antigravity_dir is not None:
+        if is_macos and is_antigravity_managed_by_brew(brew_bin):
+            agy_brew_managed = True
+            log_info("Antigravity is managed by Homebrew Cask; skipping direct .dmg check.")
+        else:
+            has_antigravity = True
 
     if run_apt and not has_apt:
         log_warn("apt-get not found; skipping APT.")
     if run_snap and not has_snap:
         log_warn("snap not found; skipping Snap.")
-    if args.antigravity_only and not has_antigravity:
-        log_warn(f"Antigravity not found at {ANTIGRAVITY_DIR}; skipping.")
+    if run_brew and not has_brew:
+        log_warn("Homebrew (brew) not found; skipping Homebrew.")
+    elif has_brew and runner.is_root:
+        log_warn(
+            "Do not run update-system with sudo on macOS (Homebrew refuses to run as root); "
+            "skipping Homebrew."
+        )
+        has_brew = False
+    if run_mas and not has_mas:
+        if args.mas_only:
+            log_warn("mas CLI not found; install it with 'brew install mas'.")
+        else:
+            log_info("mas not found; skipping Mac App Store.")
+    elif has_mas and runner.is_root:
+        log_warn("Mac App Store updates must run as your normal user (not sudo); skipping mas.")
+        has_mas = False
+    if run_macos and not has_macos:
+        log_warn("softwareupdate not found; skipping macOS system updates.")
+    if args.antigravity_only and not has_antigravity and not agy_brew_managed:
+        missing_hint = os.environ.get("ANTIGRAVITY_DIR") or (
+            "/Applications/Antigravity.app" if is_macos else str(ANTIGRAVITY_DIR)
+        )
+        log_warn(f"Antigravity not found at {missing_hint}; skipping.")
 
-    if not (has_apt or has_snap or has_antigravity):
+    if not (has_apt or has_snap or has_brew or has_mas or has_macos or has_antigravity):
         log_err("No supported package managers or apps found to check.")
         return 1
 
     apt_ready = False
     updates: list[UpdateItem] = []
     kept_back: list[str] = []
+    pinned_brew: list[str] = []
 
     if has_apt:
         apt_ready = apt_refresh_index(runner, failed_steps)
@@ -1007,15 +1735,44 @@ def main(argv: Sequence[str]) -> int:
         if snap_ready:
             updates.extend(get_snap_updates(current_snaps, failed_steps))
 
-    if has_antigravity:
+    brew_ready = False
+    if has_brew and brew_bin:
+        brew_ready = brew_refresh_index(brew_bin, failed_steps)
+        if brew_ready:
+            brew_updates, pinned_brew = get_brew_updates(
+                brew_bin,
+                greedy=args.greedy,
+                failed_steps=failed_steps,
+            )
+            updates.extend(brew_updates)
+
+    if has_mas:
+        log_header("Checking Mac App Store Updates")
+        log_info("Querying Mac App Store for available updates...")
+        updates.extend(get_mas_updates(failed_steps))
+
+    if has_macos:
+        log_header("Checking macOS System Updates")
+        log_info("Querying Apple Software Update...")
+        updates.extend(get_macos_updates(failed_steps))
+
+    if has_antigravity and antigravity_dir is not None:
         log_header("Checking Antigravity Updates")
         log_info("Checking antigravity.google/download for latest release...")
-        agy_update = get_antigravity_update(failed_steps)
+        agy_update = get_antigravity_update(
+            failed_steps,
+            install_dir=antigravity_dir,
+            os_name=os_name,
+        )
         if agy_update:
             updates.append(agy_update)
 
     if kept_back:
         log_info(f"APT packages kept back (e.g. phased/held): {', '.join(kept_back)}")
+    if pinned_brew:
+        log_info(f"Homebrew formulae pinned (skipped): {', '.join(pinned_brew)}")
+
+    can_clean = has_apt or has_snap or has_brew
 
     if args.dry_run:
         log_header("Available Updates (Dry Run)")
@@ -1025,10 +1782,12 @@ def main(argv: Sequence[str]) -> int:
             for item in updates:
                 print(f"  {format_update_item(item)}")
 
-        if not args.no_clean and (has_apt or has_snap):
+        if not args.no_clean and can_clean:
             cleanup_items = get_cleanup_items(
                 check_apt=has_apt and apt_ready,
                 check_snap=has_snap and snap_ready,
+                check_brew=has_brew and brew_ready,
+                brew_bin=brew_bin,
                 failed_steps=failed_steps,
             )
             log_header("Available Cleanup Tasks (Dry Run)")
@@ -1038,16 +1797,18 @@ def main(argv: Sequence[str]) -> int:
                 for c_item in cleanup_items:
                     print(f"  {c_item.label}")
 
-        reboot_req = check_reboot_required()
+        reboot_req = check_reboot_required(os_name=os_name)
         print_summary(
             elapsed_sec=time.monotonic() - start_time,
             dry_run=True,
             failed_steps=failed_steps,
             reboot_required=reboot_req,
+            os_name=os_name,
         )
         return 1 if failed_steps else 0
 
     app_restart_needed = False
+    macos_reboot_needed = False
     if updates:
         if args.auto_all:
             selected_updates = list(updates)
@@ -1067,17 +1828,27 @@ def main(argv: Sequence[str]) -> int:
             log_info(
                 "Selected for update: " + ", ".join(f"{it.name} ({it.source})" for it in selected_updates)
             )
-            app_restart_needed = install_selected_updates(selected_updates, runner, failed_steps)
+            app_restart_needed, macos_reboot_needed = install_selected_updates(
+                selected_updates,
+                runner,
+                failed_steps,
+                brew_bin=brew_bin,
+                greedy=args.greedy,
+                antigravity_dir=antigravity_dir,
+                os_name=os_name,
+            )
         else:
             log_info("No updates selected; skipping installations.")
     else:
         log_header("Updates")
         log_ok("All checked applications and packages are already up to date.")
 
-    if not args.no_clean and (has_apt or has_snap):
+    if not args.no_clean and can_clean:
         cleanup_items = get_cleanup_items(
             check_apt=has_apt and apt_ready,
             check_snap=has_snap and snap_ready,
+            check_brew=has_brew and brew_ready,
+            brew_bin=brew_bin,
             failed_steps=failed_steps,
         )
         if not cleanup_items:
@@ -1095,18 +1866,19 @@ def main(argv: Sequence[str]) -> int:
                     default_selected=False,
                 )
             if selected_cleanup:
-                run_selected_cleanup(selected_cleanup, runner, failed_steps)
+                run_selected_cleanup(selected_cleanup, runner, failed_steps, brew_bin=brew_bin)
             else:
                 log_header("Cleanup")
                 log_info("Cleanup skipped.")
 
-    reboot_req = check_reboot_required()
+    reboot_req = check_reboot_required(os_name=os_name, macos_reboot_needed=macos_reboot_needed)
     print_summary(
         elapsed_sec=time.monotonic() - start_time,
         dry_run=False,
         failed_steps=failed_steps,
         reboot_required=reboot_req,
         app_restart_needed=app_restart_needed,
+        os_name=os_name,
     )
     return 1 if failed_steps else 0
 

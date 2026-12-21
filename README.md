@@ -2,33 +2,52 @@
 
 ![update-system interactive terminal updater preview](docs/assets/social-preview.png)
 
-An interactive Ubuntu/Debian command-line updater that lets you pick which **APT packages**, **Snap apps**, and optional **Antigravity** desktop releases to update—and which cleanup tasks to run—through a lightweight terminal checklist.
+An interactive command-line updater for **Linux (Ubuntu/Debian)** (`APT`, `Snap`) and **macOS** (`Homebrew`, `Mac App Store`, `softwareupdate`)—plus optional **Antigravity** desktop releases—letting you pick exactly what to update and clean up through a lightweight terminal checklist. **Windows support coming soon.**
 
 Zero external Python dependencies. Works out of the box with standard Python 3.10+.
+
+## Platform Support
+
+| Platform | Status | Supported Sources |
+| :--- | :--- | :--- |
+| **Linux (Ubuntu / Debian)** | Supported | `APT`, `Snap`, Antigravity (`.tar.gz`) |
+| **macOS (Apple Silicon & Intel)** | Supported | `Homebrew` (formulae & casks), `mas` (optional), `softwareupdate`, Antigravity (`.dmg`) |
+| **Windows** | Coming soon | — |
 
 ---
 
 ## Features
 
-- **Unified interactive checklist**: Browse all available `[APT]`, `[SNAP]`, and `[APP]` updates in one scrollable terminal checklist with `current -> target` versions and download sizes.
+- **Unified interactive checklist**: Browse all available updates (`[APT]`, `[SNAP]` on Linux; `[BREW]`, `[CASK]`, `[MAS]`, `[MACOS]` on macOS; `[APP]` for Antigravity) in one scrollable terminal checklist with `current -> target` versions and details.
 - **Selective updates**:
-  - **APT**: Upgrades only the packages you check (`apt-get install`) and preserves `apt-mark auto` flags on automatically installed dependencies so `autoremove` keeps working properly.
-  - **Snap**: Refreshes only the Snaps you choose (`snap refresh <names...>`), with clear hints if an app like Firefox or VS Code is currently running.
-  - **Antigravity (optional)**: Automatically detected if installed at `/opt/antigravity` (or `$ANTIGRAVITY_DIR`), compares your installed version against the latest Linux release, performs an atomic directory swap with rollback on failure, preserves `chrome-sandbox` setuid permissions (`4755`), and keeps an `antigravity -> antigravity-app` symlink for launcher compatibility. Skipped silently if not installed.
+  - **APT (Linux)**: Upgrades only the packages you check (`apt-get install`) and preserves `apt-mark auto` flags on automatically installed dependencies so `autoremove` keeps working properly.
+  - **Snap (Linux)**: Refreshes only the Snaps you choose (`snap refresh <names...>`), with clear hints if an app like Firefox or VS Code is currently running.
+  - **Homebrew Formulae & Casks (macOS)**: Refreshes metadata (`brew update`), inspects `brew outdated --json=v2` (skipping and reporting pinned formulae; supports `--greedy` for auto-updating casks), upgrades selected formulae (`brew upgrade --formula`) and casks (`brew upgrade --cask`)—always running unprivileged (never under `sudo`).
+  - **Mac App Store (macOS, optional)**: Auto-detected when `mas` is installed (`mas outdated` -> `mas upgrade <ids...>`). Skipped cleanly if `mas` is not installed.
+  - **macOS System Updates (`softwareupdate`)**: Checks `softwareupdate -l`, lets you select individual updates, installs via `sudo softwareupdate -i`, warns about interactive Volume Owner auth for full macOS OS upgrades on Apple Silicon, and tracks restart requirements.
+  - **Antigravity (optional)**:
+    - **Linux**: Automatically detected at `/opt/antigravity` (or `$ANTIGRAVITY_DIR`), swaps tarballs atomically with rollback, preserves `chrome-sandbox` setuid permissions (`4755`), and keeps an `antigravity -> antigravity-app` symlink.
+    - **macOS**: Automatically detected at `/Applications/Antigravity.app` or `~/Applications/Antigravity.app` (or `$ANTIGRAVITY_DIR`), skipped automatically if managed by Homebrew Cask, reads version from `Contents/Resources/app.asar` (with `Info.plist` fallback), downloads `darwin-arm` (Apple Silicon, including under Rosetta 2) or `darwin-x64` `.dmg`, mounts via `hdiutil`, copies with `ditto`, swaps atomically with rollback, and detaches cleanly.
 - **Interactive cleanup confirmation**: Prompts before removing anything—previewing exact counts and sizes for:
   - Unused APT dependencies & old kernels (`apt-get autoremove --purge`)
   - Cached `.deb` archives in `/var/cache/apt/archives` (`apt-get clean`)
   - Superseded `disabled` Snap revisions (while protecting the current revision of any Snap you intentionally disabled)
-- **Reboot status check**: Reads `/var/run/reboot-required` and lists packages requesting a restart from `/var/run/reboot-required.pkgs`.
+  - Unused Homebrew formula dependencies (`brew autoremove`)
+  - Old Homebrew Cellar/Caskroom versions and stale cache (`brew cleanup`)
+- **Reboot status check**: Reads `/var/run/reboot-required` (Linux) or tracks `Action: restart` updates installed via `softwareupdate` (macOS).
 - **Resilient & script-friendly**: Waits up to 60s on dpkg locks (`DPkg::Lock::Timeout=60`), auto-skips missing managers, and supports `--dry-run` and `-y`/`--all` for automation.
 
 ---
 
 ## Requirements
 
-- **OS**: Ubuntu 22.04 LTS / 24.04 LTS / 26.04 LTS or Debian-based Linux (`apt-get`)
-- **Python**: Python `3.10+` (standard library only; `install.sh` prefers system `/usr/bin/python3`, falls back to active version managers like `pyenv`/`conda`/`mise`/`uv` by pinning the resolved interpreter path, and installs `python3` automatically via `apt` if missing)
-- **Optional**: `snapd` (for Snap updates), `curl` (for progress-bar downloads when updating Antigravity; falls back to `urllib` if absent), `sudo`
+- **OS**:
+  - **Linux**: Ubuntu 22.04 LTS / 24.04 LTS / 26.04 LTS or Debian-based Linux (`apt-get`)
+  - **macOS**: macOS 12+ (Apple Silicon or Intel)
+- **Python**: Python `3.10+` (standard library only)
+  - On **Linux**, `install.sh` prefers `/usr/bin/python3`, falls back to active version managers (`pyenv`/`conda`/`mise`/`uv`) by pinning the resolved interpreter path, and installs `python3` via `apt` if missing.
+  - On **macOS**, `install.sh` checks Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`) and python.org framework installs first (avoiding triggering the Xcode CLT GUI popup on `/usr/bin/python3`), keeps stable Homebrew symlink paths, and auto-installs `python3` via Homebrew if available.
+- **Optional**: `snapd` (Linux), `brew` / `mas` (macOS), `curl` (progress-bar downloads for Antigravity; falls back to `urllib` if absent), `sudo`
 
 ---
 
@@ -50,11 +69,11 @@ curl -fsSL https://raw.githubusercontent.com/saurav-sanjay/update-system/main/in
 
 ### Debian / Ubuntu `.deb` Package
 
-Download `update-system_1.0.1_all.deb` from the **Releases** page and install with `apt`:
+Download `update-system_1.1.0_all.deb` from the **Releases** page and install with `apt`:
 
 ```bash
-curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.0.1/update-system_1.0.1_all.deb
-sudo apt install ./update-system_1.0.1_all.deb
+curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.1.0/update-system_1.1.0_all.deb
+sudo apt install ./update-system_1.1.0_all.deb
 ```
 
 Remove anytime with `sudo apt remove update-system`.
@@ -115,11 +134,16 @@ update-system
 | Flag | Description |
 | :--- | :--- |
 | `-V`, `--version` | Print version and exit |
-| `-n`, `--dry-run` | Refresh APT index and print available updates & cleanup tasks without making changes |
+| `-n`, `--dry-run` | Refresh package indexes and print available updates & cleanup tasks without making changes |
 | `-y`, `--yes`, `--all` | Non-interactive mode: install all updates and run all cleanup tasks |
 | `--no-clean` | Skip the cleanup discovery and checklist |
-| `--apt-only` | Only check, update, and clean APT packages |
-| `--snap-only` | Only check, update, and clean Snap applications |
+| `--apt-only` | Only check, update, and clean APT packages (Linux) |
+| `--snap-only` | Only check, update, and clean Snap applications (Linux) |
+| `--brew-only` | Only check, update, and clean Homebrew formulae and casks (macOS) |
+| `--mas-only` | Only check and update Mac App Store apps via `mas` (macOS) |
+| `--macos-only` | Only check and update macOS system updates via `softwareupdate` (macOS) |
+| `--no-macos` | Skip macOS `softwareupdate` system updates |
+| `--greedy` | Include auto-updating and `:latest` Homebrew casks (macOS) |
 | `--antigravity-only` | Only check and update Antigravity |
 | `--no-antigravity` | Skip checking or updating Antigravity even if installed |
 | `-h`, `--help` | Show help message and exit |
@@ -128,7 +152,7 @@ update-system
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `ANTIGRAVITY_DIR` | `/opt/antigravity` | Override the Antigravity installation directory |
+| `ANTIGRAVITY_DIR` | `/opt/antigravity` (Linux) / `/Applications/Antigravity.app` (macOS) | Override the Antigravity installation directory |
 | `NO_COLOR` | *(unset)* | Disable ANSI color output when set to any non-empty value |
 
 ---
@@ -174,6 +198,8 @@ Elapsed time: 0m 4s
 - **`Interactive mode requires a terminal (/dev/tty)`**: You ran `update-system` without a TTY (for example in a cron job or non-interactive script). Use `update-system -y` or `update-system --dry-run`.
 - **`Snap refresh failed` while an app is open**: Snap refuses to refresh applications with running processes (such as Firefox or VS Code). Close the open Snap app and re-run `update-system --snap-only`.
 - **`Antigravity is currently running` warning**: The update was staged and swapped cleanly on disk; close and reopen Antigravity to launch the new version.
+- **`Do not run update-system with sudo on macOS`**: Homebrew refuses to run as `root`, and Mac App Store (`mas`) updates require your logged-in user session. Run `update-system` normally without `sudo`; it will prompt for `sudo` only when needed (such as `softwareupdate -i` or a root-owned `/Applications/Antigravity.app`).
+- **`~/.local/bin` not on `PATH` on macOS**: Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`, or install system-wide to `/usr/local/bin` using `./install.sh --system`.
 - **Harmless APT `N: Skipping acquire ... i386` notice**: Occurs if a third-party APT repository does not publish 32-bit packages on an `i386`-enabled Ubuntu machine; it is an informational APT notice and does not block updates.
 
 ---
@@ -189,7 +215,7 @@ make test   # Run unit and pseudo-terminal UI tests
 
 ## Versioning & Changelog
 
-This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.0.0.md](docs/releases/v1.0.0.md) for release history and notes.
+This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.1.0.md](docs/releases/v1.1.0.md) for release history and notes.
 
 ## License
 
