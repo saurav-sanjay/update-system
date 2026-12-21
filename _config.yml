@@ -1,5 +1,5 @@
 title: update-system
-description: Interactive Linux & macOS updater for APT, Snap, Homebrew, MAS, softwareupdate, and Antigravity (Windows coming soon)
+description: Interactive Linux, macOS & Windows updater for APT, Snap, Homebrew, MAS, softwareupdate, winget, Scoop, Chocolatey, Windows Update, and Antigravity
 url: "https://saurav-sanjay.github.io"
 baseurl: "/update-system"
 

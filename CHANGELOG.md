@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Windows 10/11 support**:
+  - `winget` (`[WINGET]`): refreshes sources (`winget source update`), parses fixed-width table output with ANSI/spinner stripping and pinned/explicit-target footer reporting, supports `--include-unknown` (and `--winget-only`), and upgrades selected packages silently (`winget upgrade --id <id> --exact --silent --accept-package-agreements --accept-source-agreements`), including `msstore` apps.
+  - Optional **Scoop** (`[SCOOP]`): refreshes buckets (`scoop update`), checks `scoop status --local` (skipping/reporting held apps), upgrades selected apps unprivileged, and previews/runs cleanup for old app versions (`scoop cleanup *`) and download cache (`scoop cache rm *`).
+  - Optional **Chocolatey** (`[CHOCO]`): checks `choco outdated --limit-output` (skipping/reporting pinned packages) and upgrades selected packages when running elevated as Administrator (warns and skips cleanly when non-elevated).
+  - Optional **Windows Update** (`[WIN]`): queries pending software updates via the built-in `Microsoft.Update.Session` COM API in PowerShell (zero external modules required; `--winupdate-only` / `--no-winupdate`), installs selected updates when running as Administrator, and tracks reboot requirements.
+  - **Antigravity Desktop on Windows** (`[APP] antigravity`): auto-detects `%LOCALAPPDATA%\Programs\Antigravity`, `%ProgramFiles%\Antigravity`, or `%ProgramFiles(x86)%\Antigravity` (or `$ANTIGRAVITY_DIR`), skips when managed by `winget`, resolves `windows-arm` (including WOW64 emulation via `PROCESSOR_ARCHITEW6432`) vs `windows-x64` `.exe`, checks running processes via `tasklist`, and runs the NSIS installer silently (`/S`).
+  - **Windows Console & Core Runtime**: conditional POSIX/Windows stdlib imports, `ENABLE_VIRTUAL_TERMINAL_PROCESSING` VT100 setup, `msvcrt` interactive checklist backend, UTF-8 safe `subprocess` decoding, `ctypes` Administrator detection (`IsUserAnAdmin`), and `winreg` reboot-pending detection (CBS & Windows Update keys).
+  - **PowerShell installer & uninstaller**: added `install.ps1` (supports local `-Link`/`-Prefix` and remote `irm | iex`, skips Windows Store Python stub aliases, pins concrete Python `3.10+` in `update-system.cmd`, optionally installs Python via `winget`, manages User `PATH`) and `uninstall.ps1`.
+- Cross-platform Windows unit tests and a `windows-latest` GitHub Actions CI job.
+- Updated `Makefile` `dist` target to bundle `install.ps1` and `uninstall.ps1`.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

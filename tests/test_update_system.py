@@ -3,23 +3,26 @@
 
 from __future__ import annotations
 
-import fcntl
 import importlib.machinery
 import importlib.util
 import json
 import os
 from pathlib import Path
-import pty
 import shutil
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
-import termios
 import threading
 import time
 import unittest
+
+IS_WIN = sys.platform == "win32"
+if not IS_WIN:
+    import fcntl
+    import pty
+    import termios
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "bin" / "update-system"
@@ -142,11 +145,19 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertTrue(mac_args.greedy)
         self.assertTrue(mac_args.no_macos)
 
+        win_args = self.mod.parse_args(["--winget-only", "--include-unknown", "--no-winupdate"])
+        self.assertTrue(win_args.winget_only)
+        self.assertTrue(win_args.include_unknown)
+        self.assertTrue(win_args.no_winupdate)
+
         for bad_args in (
             ["--apt-only", "--snap-only"],
             ["--apt-only", "--brew-only"],
             ["--brew-only", "--mas-only"],
             ["--macos-only", "--no-macos"],
+            ["--winget-only", "--scoop-only"],
+            ["--choco-only", "--winupdate-only"],
+            ["--winupdate-only", "--no-winupdate"],
             ["--antigravity-only", "--no-antigravity"],
             ["--self-update", "--brew-only"],
         ):
@@ -158,6 +169,7 @@ class UpdateSystemTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 2)
 
+    @unittest.skipIf(IS_WIN, "POSIX PTY test")
     def test_checklist_pty_interactions(self) -> None:
         items = ["alpha", "beta", "gamma", "delta"]
 
@@ -255,6 +267,7 @@ class UpdateSystemTests(unittest.TestCase):
         finally:
             self.mod.run_cmd = orig_run_cmd
 
+    @unittest.skipIf(IS_WIN, "POSIX tarball swap/chmod/symlink test")
     def test_antigravity_asar_html_and_install_flows(self) -> None:
         self.assertGreater(
             self.mod.parse_version_tuple("2.42.0"),
@@ -359,6 +372,7 @@ class UpdateSystemTests(unittest.TestCase):
                     self.mod.download_file = orig_download
                     self.mod.is_antigravity_running = orig_running
 
+    @unittest.skipIf(IS_WIN, "POSIX mv rollback test")
     def test_antigravity_install_rollback_on_swap_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -412,6 +426,7 @@ class UpdateSystemTests(unittest.TestCase):
             finally:
                 self.mod.download_file = orig_download
 
+    @unittest.skipIf(IS_WIN, "Bash install.sh test")
     def test_piped_install_and_uninstall(self) -> None:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -852,6 +867,8 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertNotIn("\r", non_tty_out)
 
         # TTY (PTY child): emits animated spinner with slow hint, clears line cleanly, logs summary.
+        if IS_WIN:
+            return
         master_fd, slave_fd = pty.openpty()
         fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         pid = os.fork()
@@ -947,22 +964,230 @@ class UpdateSystemTests(unittest.TestCase):
                 updated_text = target.read_text(encoding="utf-8")
                 self.assertEqual(updated_text.splitlines()[0], "#!/opt/homebrew/bin/python3")
                 self.assertIn('__version__ = "9.9.9"', updated_text)
-                self.assertEqual(target.stat().st_mode & 0o755, 0o755)
+                if not IS_WIN:
+                    self.assertEqual(target.stat().st_mode & 0o755, 0o755)
             finally:
                 self.mod.check_self_update = orig_check
                 self.mod.download_file = orig_download
 
             # Git symlink mode refuses overwrite and prints git pull hint
-            fake_repo = Path(tmp) / "repo"
-            (fake_repo / ".git").mkdir(parents=True)
-            (fake_repo / "bin").mkdir()
-            repo_bin = fake_repo / "bin" / "update-system"
-            repo_bin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-            link_path = Path(tmp) / "link-bin"
-            link_path.symlink_to(repo_bin)
-            mode_link, _, repo_root = self.mod.detect_self_install_mode(link_path)
-            self.assertEqual(mode_link, "git_link")
-            self.assertEqual(repo_root, fake_repo)
+            if not IS_WIN:
+                fake_repo = Path(tmp) / "repo"
+                (fake_repo / ".git").mkdir(parents=True)
+                (fake_repo / "bin").mkdir()
+                repo_bin = fake_repo / "bin" / "update-system"
+                repo_bin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+                link_path = Path(tmp) / "link-bin"
+                link_path.symlink_to(repo_bin)
+                mode_link, _, repo_root = self.mod.detect_self_install_mode(link_path)
+                self.assertEqual(mode_link, "git_link")
+                self.assertEqual(repo_root, fake_repo)
+
+    def test_windows_winget_scoop_choco_and_winupdate_flows(self) -> None:
+        winget_sample = (
+            "   - \r   \\ \r                                                                      \r"
+            "\x1b[1mName                      Id                      Version      Available    Source\x1b[0m\n"
+            "----------------------------------------------------------------------------------\n"
+            "Git                       Git.Git                 2.47.0       2.48.0       winget\n"
+            "Windows Terminal          Microsoft.WindowsTerm…  1.20.11781   1.21.2911    msstore\n"
+            "2 upgrades available.\n"
+            "The following packages have an upgrade available, but require explicit targeting for upgrade:\n"
+            "Name                      Id                      Version      Available    Source\n"
+            "----------------------------------------------------------------------------------\n"
+            "Node.js                   OpenJS.NodeJS.LTS       20.18.0      22.12.0      winget\n"
+        )
+        winget_items, pinned_winget = self.mod.parse_winget_upgrade_output(winget_sample)
+        self.assertEqual(pinned_winget, ["OpenJS.NodeJS.LTS"])
+        self.assertEqual(
+            [(it.source, it.name, it.current, it.target, it.detail) for it in winget_items],
+            [
+                ("WINGET", "Git", "2.47.0", "2.48.0", ""),
+                ("WINGET", "Windows Terminal", "1.20.11781", "1.21.2911", "msstore"),
+            ],
+        )
+
+        scoop_sample = (
+            "Name       Installed Version  Latest Version  Missing Dependencies  Info\n"
+            "----       -----------------  --------------  --------------------  ----\n"
+            "jq         1.7.0              1.7.1                                 \n"
+            "nodejs-lts 20.18.0            22.12.0                               Held package\n"
+        )
+        scoop_items, held_scoop = self.mod.parse_scoop_status_output(scoop_sample)
+        self.assertEqual(held_scoop, ["nodejs-lts"])
+        self.assertEqual([(it.source, it.name, it.current, it.target) for it in scoop_items], [
+            ("SCOOP", "jq", "1.7.0", "1.7.1"),
+        ])
+
+        choco_sample = (
+            "7zip|24.08|24.09|false\n"
+            "git|2.47.0|2.48.0|true\n"
+            "Chocolatey v2.3.0\n"
+        )
+        choco_items, pinned_choco = self.mod.parse_choco_outdated_output(choco_sample)
+        self.assertEqual(pinned_choco, ["git"])
+        self.assertEqual([(it.source, it.name, it.current, it.target) for it in choco_items], [
+            ("CHOCO", "7zip", "24.08", "24.09"),
+        ])
+
+        # Single JSON object (PowerShell ConvertTo-Json quirk) and array both parse cleanly.
+        single_wu = json.dumps({
+            "Id": "abc-123",
+            "Title": "2026-12 Cumulative Update for Windows 11",
+            "KB": "5048667",
+            "Size": 52428800,
+            "RebootMayBeRequired": True,
+        })
+        wu_items = self.mod.parse_windows_updates_json(single_wu)
+        self.assertEqual(len(wu_items), 1)
+        self.assertEqual(wu_items[0].source, "WIN")
+        self.assertEqual(wu_items[0].target, "KB5048667")
+        self.assertTrue(wu_items[0].requires_restart)
+        self.assertIn("restart", wu_items[0].detail)
+
+        # Tag alignment formatting handles [WINGET] without collapsing spaces.
+        self.assertTrue(self.mod.format_update_item(winget_items[0]).startswith("[WINGET] Git"))
+
+        # Scoop cleanup discovery + non-admin guard for choco/WIN + winget/scoop commands.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apps_dir = tmp_path / "apps"
+            (apps_dir / "jq" / "1.7.0").mkdir(parents=True)
+            (apps_dir / "jq" / "1.7.1").mkdir(parents=True)
+            cache_dir = tmp_path / "cache"
+            cache_dir.mkdir()
+            (cache_dir / "jq#1.7.1.zip").write_bytes(b"x" * 2048)
+
+            failed: list[str] = []
+            cleanup = self.mod.get_cleanup_items(
+                check_scoop=True,
+                scoop_apps_dir=apps_dir,
+                scoop_cache_dir=cache_dir,
+                failed_steps=failed,
+            )
+            self.assertEqual([c.kind for c in cleanup], ["scoop_cleanup", "scoop_cache"])
+            self.assertIn("2 old app version", cleanup[0].label)
+            self.assertIn("1 file(s)", cleanup[1].label)
+
+            orig_run_cmd = self.mod.run_cmd
+            recorded: list[list[str]] = []
+
+            def fake_win_run_cmd(cmd, *, capture=False, c_locale=False, extra_env=None):
+                recorded.append(list(cmd))
+                if cmd[:3] == ["winget", "list", "--id"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Google.Antigravity 2.41.1\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            class NonAdminRunner:
+                is_root = False
+
+            self.mod.run_cmd = fake_win_run_cmd
+            try:
+                self.assertTrue(self.mod.is_antigravity_managed_by_winget("winget"))
+                recorded.clear()
+                failed.clear()
+                self.mod.install_selected_updates(
+                    [winget_items[0], scoop_items[0], choco_items[0], wu_items[0]],
+                    NonAdminRunner(),
+                    failed,
+                    winget_bin="winget",
+                    scoop_bin="scoop",
+                    choco_bin="choco",
+                    ps_bin="powershell.exe",
+                    os_name="Windows",
+                )
+                self.assertIn(
+                    [
+                        "winget", "upgrade", "--id", "Git.Git", "--exact", "--silent",
+                        "--accept-package-agreements", "--accept-source-agreements",
+                    ],
+                    recorded,
+                )
+                self.assertIn(["scoop", "update", "jq"], recorded)
+                self.assertIn("choco upgrade (requires Administrator)", failed)
+                self.assertIn("Windows Update install (requires Administrator)", failed)
+                # Ensure choco and Windows Update install commands were NOT executed non-elevated.
+                self.assertFalse(any(c[0] == "choco" for c in recorded))
+                self.assertFalse(any(c[0] == "powershell.exe" for c in recorded))
+
+                recorded.clear()
+                failed.clear()
+                self.mod.run_selected_cleanup(cleanup, NonAdminRunner(), failed, scoop_bin="scoop")
+                self.assertEqual(recorded, [["scoop", "cleanup", "*"], ["scoop", "cache", "rm", "*"]])
+            finally:
+                self.mod.run_cmd = orig_run_cmd
+
+    def test_windows_antigravity_html_arch_and_install(self) -> None:
+        sample_html = (
+            '<a href="https://storage.googleapis.com/antigravity-public/antigravity-hub/'
+            '2.42.0-6194469217894400/windows-x64/Antigravity-x64.exe">Windows x64</a>'
+            '<a href="https://storage.googleapis.com/antigravity-public/antigravity-hub/'
+            '2.42.0-6194469217894400/windows-arm/Antigravity-arm64.exe">Windows ARM64</a>'
+        )
+        self.assertEqual(
+            self.mod.parse_antigravity_download_html(sample_html, "windows-x64", artifact_name="Antigravity-x64.exe"),
+            (
+                "2.42.0",
+                "https://storage.googleapis.com/antigravity-public/antigravity-hub/"
+                "2.42.0-6194469217894400/windows-x64/Antigravity-x64.exe",
+            ),
+        )
+        self.assertEqual(
+            self.mod.parse_antigravity_download_html(sample_html, "windows-arm", artifact_name="Antigravity-arm64.exe")[0],
+            "2.42.0",
+        )
+
+        # Emulated ARM64 detection via PROCESSOR_ARCHITEW6432
+        orig_wow = os.environ.get("PROCESSOR_ARCHITEW6432")
+        orig_arch = os.environ.get("PROCESSOR_ARCHITECTURE")
+        try:
+            os.environ["PROCESSOR_ARCHITEW6432"] = "ARM64"
+            os.environ["PROCESSOR_ARCHITECTURE"] = "AMD64"
+            self.assertEqual(self.mod.get_antigravity_windows_arch(), ("windows-arm", "Antigravity-arm64.exe"))
+        finally:
+            if orig_wow is None:
+                os.environ.pop("PROCESSOR_ARCHITEW6432", None)
+            else:
+                os.environ["PROCESSOR_ARCHITEW6432"] = orig_wow
+            if orig_arch is None:
+                os.environ.pop("PROCESSOR_ARCHITECTURE", None)
+            else:
+                os.environ["PROCESSOR_ARCHITECTURE"] = orig_arch
+
+        orig_run_cmd = self.mod.run_cmd
+        orig_download = self.mod.download_file
+        executed: list[list[str]] = []
+
+        def fake_win_agy_cmd(cmd, *, capture=False, c_locale=False, extra_env=None):
+            executed.append(list(cmd))
+            if cmd[0] == "tasklist":
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout='"Antigravity.exe","1234","Console","1","200,000 K"\n', stderr=""
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        self.mod.run_cmd = fake_win_agy_cmd
+        self.mod.download_file = lambda url, dest: bool(dest.write_bytes(b"MZexe") or True)
+        failed: list[str] = []
+        try:
+            self.assertTrue(self.mod.is_antigravity_running(os_name="Windows"))
+            item = self.mod.UpdateItem(
+                source="APP",
+                name="antigravity",
+                current="2.41.1",
+                target="2.42.0",
+                detail="exe",
+                download_url="https://example.test/Antigravity-x64.exe",
+            )
+            restart = self.mod.install_antigravity_windows_update(item, failed)
+            self.assertTrue(restart)
+            self.assertEqual(failed, [])
+            self.assertTrue(any(c[-1] == "/S" and c[0].endswith(".exe") for c in executed))
+        finally:
+            self.mod.run_cmd = orig_run_cmd
+            self.mod.download_file = orig_download
+
+        self.assertTrue(self.mod.check_reboot_required(os_name="Windows", windows_reboot_needed=True))
+        self.assertFalse(self.mod.check_reboot_required(os_name="Windows", windows_reboot_needed=False))
 
 
 if __name__ == "__main__":

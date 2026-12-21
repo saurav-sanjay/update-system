@@ -12,27 +12,70 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04, macos-latest]
+        os: [ubuntu-22.04, ubuntu-24.04, macos-latest, windows-latest]
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check Python version
+      - name: Check Python version (Unix)
+        if: runner.os != 'Windows'
         run: python3 --version
 
-      - name: Run lint and version checks
+      - name: Run lint and version checks (Unix)
+        if: runner.os != 'Windows'
         run: make lint
 
-      - name: Run test suite
+      - name: Run test suite (Unix)
+        if: runner.os != 'Windows'
         run: make test
 
-      - name: Verify install and uninstall
+      - name: Verify install and uninstall (Unix)
+        if: runner.os != 'Windows'
         run: |
           tmp_home="$(mktemp -d)"
           HOME="$tmp_home" ./install.sh
           PATH="$tmp_home/.local/bin:$PATH" update-system --version
           PATH="$tmp_home/.local/bin:$PATH" update-system --help >/dev/null
           HOME="$tmp_home" ./uninstall.sh
+
+      - name: Set up Python (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run lint and version checks (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python --version
+          python -m py_compile bin/update-system
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $expected = (Get-Content -Raw VERSION).Trim()
+          $actual = (python bin/update-system --version).Trim().Split(" ")[1]
+          if ($actual -ne $expected) {
+            throw "Version mismatch: VERSION=$expected vs CLI=$actual"
+          }
+          Write-Host "Lint and version check passed ($expected)."
+
+      - name: Run test suite (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify install.ps1 and uninstall.ps1 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:TEMP ("update-system-ci-" + [Guid]::NewGuid().ToString("N"))
+          .\install.ps1 -Prefix $tmp -NoModifyPath -NoAutoPython
+          $shim = Join-Path $tmp "update-system.cmd"
+          & $shim --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $shim --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\uninstall.ps1 -Prefix $tmp -KeepPath
+          if (Test-Path -LiteralPath $shim) { throw "uninstall.ps1 failed to remove $shim" }
 
       - name: Verify .deb and dist packaging (Linux)
         if: runner.os == 'Linux'

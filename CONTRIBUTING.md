@@ -4,7 +4,7 @@ Thank you for your interest in contributing!
 
 ## Principles
 
-1. **Zero external runtime dependencies**: `bin/update-system` must run using only the Python 3.10+ standard library and standard Linux/macOS CLI tools.
+1. **Zero external runtime dependencies**: `bin/update-system` must run using only the Python 3.10+ standard library and standard Linux/macOS/Windows CLI tools.
 2. **Safe defaults**: Never silently remove user packages or overwrite system state without clear confirmation or explicit `-y`/`--all` opt-in.
 3. **Clean terminal restoration**: Any interactive UI changes must always restore terminal `termios` state and cursor visibility (`\033[?25h`), even on `Esc` or `Ctrl+C`.
 

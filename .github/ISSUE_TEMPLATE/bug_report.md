@@ -15,7 +15,7 @@ Command run (for example `update-system --dry-run`) and steps to reproduce.
 Paste the relevant output (please omit any personal/sensitive info).
 
 **Environment**
-- OS & version (Linux `lsb_release -a` / `/etc/os-release`, or macOS `sw_vers`):
+- OS & version (Linux `lsb_release -a` / `/etc/os-release`, macOS `sw_vers`, or Windows `winver`):
 - `update-system --version`:
-- Python version (`python3 --version`):
-- Terminal emulator / SSH / tmux:
+- Python version (`python3 --version` or `python --version`):
+- Terminal emulator / SSH / tmux / Windows Terminal:

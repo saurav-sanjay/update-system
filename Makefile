@@ -68,7 +68,7 @@ dist: clean lint test deb
 	cp bin/update-system "$(DIST_DIR)/$(ARCHIVE_NAME)/bin/"
 	cp tests/test_update_system.py "$(DIST_DIR)/$(ARCHIVE_NAME)/tests/"
 	cp docs/releases/v*.md "$(DIST_DIR)/$(ARCHIVE_NAME)/docs/releases/" 2>/dev/null || true
-	cp README.md CHANGELOG.md CONTRIBUTING.md LICENSE VERSION install.sh uninstall.sh Makefile \
+	cp README.md CHANGELOG.md CONTRIBUTING.md LICENSE VERSION install.sh uninstall.sh install.ps1 uninstall.ps1 Makefile \
 		"$(DIST_DIR)/$(ARCHIVE_NAME)/"
 	tar -czf "$(DIST_DIR)/$(ARCHIVE_NAME).tar.gz" -C "$(DIST_DIR)" "$(ARCHIVE_NAME)"
 	rm -rf "$(DIST_DIR)/$(ARCHIVE_NAME)"

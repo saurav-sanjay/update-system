@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-update-system - Interactive system updater for Linux (APT, Snap) and macOS
-(Homebrew, Mac App Store, softwareupdate), plus optional Antigravity desktop updates.
+update-system - Interactive system updater for Linux (APT, Snap), macOS
+(Homebrew, Mac App Store, softwareupdate), and Windows (winget, Scoop,
+Chocolatey, Windows Update), plus optional Antigravity desktop updates.
 
 Lists available updates so you can pick individual packages and apps via an
 interactive terminal checklist, confirms cleanup actions, and reports reboot
@@ -18,23 +19,31 @@ from pathlib import Path
 import platform
 import plistlib
 import re
-import select
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
-import termios
 import threading
 import time
-import tty
 from typing import Callable, Sequence, TypeVar
 import urllib.error
 import urllib.request
 
+IS_WINDOWS_RUNTIME = sys.platform == "win32"
+
+if IS_WINDOWS_RUNTIME:
+    import ctypes
+    import msvcrt
+    import winreg
+else:
+    import select
+    import termios
+    import tty
+
 T = TypeVar("T")
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
 REBOOT_REQUIRED_FILE = Path("/var/run/reboot-required")
@@ -44,8 +53,12 @@ APT_LOCK_TIMEOUT = "60"
 ANTIGRAVITY_DIR = Path(os.environ.get("ANTIGRAVITY_DIR", "/opt/antigravity"))
 ANTIGRAVITY_ASAR = ANTIGRAVITY_DIR / "resources" / "app.asar"
 ANTIGRAVITY_EXEC_NAMES = ("antigravity", "antigravity-app")
+ANTIGRAVITY_WIN_EXEC = "Antigravity.exe"
 ANTIGRAVITY_DOWNLOAD_PAGE = "https://antigravity.google/download"
 BREW_FALLBACK_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+WINGET_ANTIGRAVITY_IDS = ("Google.Antigravity",)
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_WINDOWS_VT_ENABLED: bool | None = None
 SELF_DEFAULT_REPO = "saurav-sanjay/update-system"
 SELF_REPO = os.environ.get("UPDATE_SYSTEM_REPO", SELF_DEFAULT_REPO).strip() or SELF_DEFAULT_REPO
 
@@ -54,11 +67,61 @@ def get_os_name() -> str:
     return platform.system()
 
 
+def enable_windows_vt_mode() -> bool:
+    """Enable ANSI VT100 escape processing on Windows consoles when available."""
+    global _WINDOWS_VT_ENABLED
+    if not IS_WINDOWS_RUNTIME:
+        return True
+    if _WINDOWS_VT_ENABLED is not None:
+        return _WINDOWS_VT_ENABLED
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if handle in (0, -1):
+            _WINDOWS_VT_ENABLED = False
+            return False
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)) == 0:
+            _WINDOWS_VT_ENABLED = False
+            return False
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        if mode.value & ENABLE_VIRTUAL_TERMINAL_PROCESSING:
+            _WINDOWS_VT_ENABLED = True
+            return True
+        if kernel32.SetConsoleMode(handle, mode.value | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0:
+            _WINDOWS_VT_ENABLED = True
+            return True
+    except (AttributeError, OSError, ValueError):
+        pass
+    _WINDOWS_VT_ENABLED = False
+    return False
+
+
+def is_windows_admin() -> bool:
+    """Return True if the current Windows process holds Administrator privileges."""
+    if not IS_WINDOWS_RUNTIME:
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin() != 0)
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def strip_ansi_and_cr(text: str) -> str:
+    """Strip ANSI escape codes and collapse carriage-return spinner frames to final lines."""
+    cleaned_lines: list[str] = []
+    for raw_line in text.splitlines():
+        segment = raw_line.split("\r")[-1]
+        cleaned_lines.append(ANSI_ESCAPE_RE.sub("", segment))
+    return "\n".join(cleaned_lines)
+
+
 class Ansi:
     """ANSI color escapes, disabled automatically when stdout is not a TTY or NO_COLOR is set."""
 
     def __init__(self) -> None:
-        enabled = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        vt_ok = (not IS_WINDOWS_RUNTIME) or enable_windows_vt_mode()
+        enabled = sys.stdout.isatty() and vt_ok and not os.environ.get("NO_COLOR")
         self.bold = "\033[1m" if enabled else ""
         self.dim = "\033[2m" if enabled else ""
         self.red = "\033[0;31m" if enabled else ""
@@ -75,7 +138,7 @@ C = Ansi()
 
 @dataclass(frozen=True)
 class UpdateItem:
-    source: str  # "APT", "SNAP", "APP", "BREW", "CASK", "MAS", or "MACOS"
+    source: str  # "APT", "SNAP", "APP", "BREW", "CASK", "MAS", "MACOS", "WINGET", "SCOOP", "CHOCO", or "WIN"
     name: str
     current: str
     target: str
@@ -88,7 +151,7 @@ class UpdateItem:
 
 @dataclass(frozen=True)
 class CleanupItem:
-    kind: str  # "apt_autoremove", "apt_clean", "snap_remove", "brew_autoremove", "brew_clean"
+    kind: str  # "apt_autoremove", "apt_clean", "snap_remove", "brew_autoremove", "brew_clean", "scoop_cleanup", "scoop_cache"
     label: str
     target: str = ""
     revision: str = ""
@@ -143,7 +206,7 @@ class StatusSpinner:
         self._summary: str | None = None
         self._status = "ok"
         self._start = 0.0
-        self._is_tty = sys.stdout.isatty()
+        self._is_tty = sys.stdout.isatty() and ((not IS_WINDOWS_RUNTIME) or enable_windows_vt_mode())
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -243,29 +306,42 @@ def run_cmd(
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    if c_locale:
+    if c_locale and not IS_WINDOWS_RUNTIME:
         env["LC_ALL"] = "C"
     if extra_env:
         env.update(extra_env)
+    kwargs: dict[str, object] = {}
+    if IS_WINDOWS_RUNTIME:
+        kwargs["encoding"] = "utf-8"
+        kwargs["errors"] = "replace"
     return subprocess.run(
         list(cmd),
         env=env,
         capture_output=capture,
         text=True,
         check=False,
+        **kwargs,
     )
 
 
 class Runner:
-    """Runs privileged commands via sudo when not already root."""
+    """Runs privileged commands via sudo on POSIX, or tracks Administrator status on Windows."""
 
     def __init__(self) -> None:
-        self.is_root = os.geteuid() == 0
+        if IS_WINDOWS_RUNTIME:
+            self.is_root = is_windows_admin()
+        else:
+            self.is_root = os.geteuid() == 0
         self.sudo_authed = self.is_root
 
     def ensure_sudo(self) -> None:
         if self.sudo_authed:
             return
+        if IS_WINDOWS_RUNTIME:
+            raise RuntimeError(
+                "Administrator privileges are required for this action. "
+                "Re-run update-system from an elevated PowerShell or Terminal."
+            )
         if not shutil.which("sudo"):
             raise RuntimeError("Root privileges are required and 'sudo' was not found.")
         log_info("Authenticating with sudo...")
@@ -276,9 +352,196 @@ class Runner:
 
     def as_root(self, cmd: Sequence[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
         if not self.is_root:
+            if IS_WINDOWS_RUNTIME:
+                raise RuntimeError(
+                    "Administrator privileges are required for this action. "
+                    "Re-run update-system from an elevated PowerShell or Terminal."
+                )
             self.ensure_sudo()
             cmd = ["sudo", *cmd]
         return run_cmd(cmd, capture=capture)
+
+
+def read_key_windows() -> str:
+    """Read a single keypress or extended scan code on Windows via msvcrt."""
+    ch = msvcrt.getwch()
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    if ch in ("\r", "\n"):
+        return "ENTER"
+    if ch == " ":
+        return "SPACE"
+    if ch in ("a", "A"):
+        return "TOGGLE_ALL"
+    if ch in ("n", "N"):
+        return "SELECT_NONE"
+    if ch in ("q", "Q"):
+        return "CANCEL"
+    if ch in ("j", "J"):
+        return "DOWN"
+    if ch in ("k", "K"):
+        return "UP"
+    if ch == "\x1b":
+        return "CANCEL"
+    if ch in ("\x00", "\xe0"):
+        code = msvcrt.getwch()
+        return {
+            "H": "UP",
+            "P": "DOWN",
+            "I": "PGUP",
+            "Q": "PGDN",
+            "G": "HOME",
+            "O": "END",
+        }.get(code, "OTHER")
+    return "OTHER"
+
+
+def _run_checklist_loop(
+    title: str,
+    items: Sequence[T],
+    format_item: Callable[[T], str],
+    *,
+    cancel_label: str,
+    default_selected: bool,
+    write_fn: Callable[[str], None],
+    read_key_fn: Callable[[], str],
+) -> list[T] | None:
+    cursor = 0
+    scroll = 0
+    selected = [default_selected] * len(items)
+    prev_lines = 0
+    cancelled = False
+
+    def render() -> int:
+        nonlocal scroll
+        cols, rows = shutil.get_terminal_size((80, 24))
+        max_visible = max(1, min(len(items), rows - 5))
+
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + max_visible:
+            scroll = cursor - max_visible + 1
+
+        lines: list[str] = []
+        header_plain = truncate_text(f"==> {title} ({len(items)} available)", cols - 1)
+        hint_plain = truncate_text(
+            f"Up/Down move | Space toggle | a toggle all | n none | Enter confirm | q {cancel_label}",
+            cols - 1,
+        )
+        lines.append(f"\033[1;34m{header_plain}\033[0m")
+        lines.append(f"\033[2m{hint_plain}\033[0m")
+
+        end_idx = min(len(items), scroll + max_visible)
+        for idx in range(scroll, end_idx):
+            is_cur = idx == cursor
+            is_sel = selected[idx]
+            prefix = ">" if is_cur else " "
+            box = "[x]" if is_sel else "[ ]"
+            body = truncate_text(format_item(items[idx]), max(10, cols - 9))
+            line = f" {prefix} {box} {body}"
+            if is_cur:
+                lines.append(f"\033[1;36m{line}\033[0m")
+            elif is_sel:
+                lines.append(f"\033[32m{line}\033[0m")
+            else:
+                lines.append(line)
+
+        sel_count = sum(1 for s in selected if s)
+        range_info = (
+            f"Showing {scroll + 1}-{end_idx} of {len(items)}"
+            if len(items) > max_visible
+            else f"{len(items)} item(s)"
+        )
+        footer_plain = truncate_text(f"Selected: {sel_count}/{len(items)} ({range_info})", cols - 1)
+        lines.append(f"\033[1m{footer_plain}\033[0m")
+
+        out: list[str] = []
+        if prev_lines > 0:
+            out.append(f"\033[{prev_lines}A\r")
+        for line in lines:
+            out.append(f"\033[2K{line}\n")
+        out.append("\033[J")
+        write_fn("".join(out))
+        return len(lines)
+
+    try:
+        write_fn("\033[?25l")
+        prev_lines = render()
+
+        while True:
+            key = read_key_fn()
+            if key == "UP":
+                cursor = (cursor - 1) % len(items)
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(items)
+            elif key == "PGUP":
+                _, rows = shutil.get_terminal_size((80, 24))
+                step = max(1, rows - 6)
+                cursor = max(0, cursor - step)
+            elif key == "PGDN":
+                _, rows = shutil.get_terminal_size((80, 24))
+                step = max(1, rows - 6)
+                cursor = min(len(items) - 1, cursor + step)
+            elif key == "HOME":
+                cursor = 0
+            elif key == "END":
+                cursor = len(items) - 1
+            elif key == "SPACE":
+                selected[cursor] = not selected[cursor]
+            elif key == "TOGGLE_ALL":
+                target_state = not all(selected)
+                selected = [target_state] * len(items)
+            elif key == "SELECT_NONE":
+                selected = [False] * len(items)
+            elif key == "ENTER":
+                break
+            elif key == "CANCEL":
+                cancelled = True
+                break
+            else:
+                continue
+            prev_lines = render()
+    finally:
+        if prev_lines > 0:
+            write_fn(f"\033[{prev_lines}A\r\033[J")
+        write_fn("\033[?25h")
+
+    if cancelled:
+        return None
+    return [item for item, is_sel in zip(items, selected) if is_sel]
+
+
+def _run_checklist_windows(
+    title: str,
+    items: Sequence[T],
+    format_item: Callable[[T], str],
+    *,
+    cancel_label: str = "quit",
+    default_selected: bool = False,
+) -> list[T] | None:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise RuntimeError(
+            "Interactive mode requires a terminal. Use -y/--all or -n/--dry-run."
+        )
+    if not enable_windows_vt_mode():
+        raise RuntimeError(
+            "Interactive checklist requires ANSI VT terminal support (use Windows Terminal, "
+            "or run with -y/--all or -n/--dry-run)."
+        )
+
+    def write_stdout(text: str) -> None:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    return _run_checklist_loop(
+        title,
+        items,
+        format_item,
+        cancel_label=cancel_label,
+        default_selected=default_selected,
+        write_fn=write_stdout,
+        read_key_fn=read_key_windows,
+    )
 
 
 def read_key(fd: int) -> str:
@@ -357,6 +620,15 @@ def run_checklist(
     if not items:
         return []
 
+    if IS_WINDOWS_RUNTIME:
+        return _run_checklist_windows(
+            title,
+            items,
+            format_item,
+            cancel_label=cancel_label,
+            default_selected=default_selected,
+        )
+
     try:
         tty_file = open("/dev/tty", "r+b", buffering=0)
     except OSError as exc:
@@ -372,115 +644,24 @@ def run_checklist(
         )
 
     old_attrs = termios.tcgetattr(fd)
-    cursor = 0
-    scroll = 0
-    selected = [default_selected] * len(items)
-    prev_lines = 0
-    cancelled = False
 
     def write_tty(text: str) -> None:
         tty_file.write(text.encode("utf-8", errors="replace"))
 
-    def render() -> int:
-        nonlocal scroll
-        cols, rows = shutil.get_terminal_size((80, 24))
-        max_visible = max(1, min(len(items), rows - 5))
-
-        if cursor < scroll:
-            scroll = cursor
-        elif cursor >= scroll + max_visible:
-            scroll = cursor - max_visible + 1
-
-        lines: list[str] = []
-        header_plain = truncate_text(f"==> {title} ({len(items)} available)", cols - 1)
-        hint_plain = truncate_text(
-            f"Up/Down move | Space toggle | a toggle all | n none | Enter confirm | q {cancel_label}",
-            cols - 1,
-        )
-        lines.append(f"\033[1;34m{header_plain}\033[0m")
-        lines.append(f"\033[2m{hint_plain}\033[0m")
-
-        end_idx = min(len(items), scroll + max_visible)
-        for idx in range(scroll, end_idx):
-            is_cur = idx == cursor
-            is_sel = selected[idx]
-            prefix = ">" if is_cur else " "
-            box = "[x]" if is_sel else "[ ]"
-            body = truncate_text(format_item(items[idx]), max(10, cols - 9))
-            line = f" {prefix} {box} {body}"
-            if is_cur:
-                lines.append(f"\033[1;36m{line}\033[0m")
-            elif is_sel:
-                lines.append(f"\033[32m{line}\033[0m")
-            else:
-                lines.append(line)
-
-        sel_count = sum(1 for s in selected if s)
-        range_info = (
-            f"Showing {scroll + 1}-{end_idx} of {len(items)}"
-            if len(items) > max_visible
-            else f"{len(items)} item(s)"
-        )
-        footer_plain = truncate_text(f"Selected: {sel_count}/{len(items)} ({range_info})", cols - 1)
-        lines.append(f"\033[1m{footer_plain}\033[0m")
-
-        out: list[str] = []
-        if prev_lines > 0:
-            out.append(f"\033[{prev_lines}A\r")
-        for line in lines:
-            out.append(f"\033[2K{line}\n")
-        out.append("\033[J")
-        write_tty("".join(out))
-        return len(lines)
-
     try:
         tty.setcbreak(fd)
-        write_tty("\033[?25l")
-        prev_lines = render()
-
-        while True:
-            key = read_key(fd)
-            if key == "UP":
-                cursor = (cursor - 1) % len(items)
-            elif key == "DOWN":
-                cursor = (cursor + 1) % len(items)
-            elif key == "PGUP":
-                _, rows = shutil.get_terminal_size((80, 24))
-                step = max(1, rows - 6)
-                cursor = max(0, cursor - step)
-            elif key == "PGDN":
-                _, rows = shutil.get_terminal_size((80, 24))
-                step = max(1, rows - 6)
-                cursor = min(len(items) - 1, cursor + step)
-            elif key == "HOME":
-                cursor = 0
-            elif key == "END":
-                cursor = len(items) - 1
-            elif key == "SPACE":
-                selected[cursor] = not selected[cursor]
-            elif key == "TOGGLE_ALL":
-                target_state = not all(selected)
-                selected = [target_state] * len(items)
-            elif key == "SELECT_NONE":
-                selected = [False] * len(items)
-            elif key == "ENTER":
-                break
-            elif key == "CANCEL":
-                cancelled = True
-                break
-            else:
-                continue
-            prev_lines = render()
+        return _run_checklist_loop(
+            title,
+            items,
+            format_item,
+            cancel_label=cancel_label,
+            default_selected=default_selected,
+            write_fn=write_tty,
+            read_key_fn=lambda: read_key(fd),
+        )
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
-        if prev_lines > 0:
-            write_tty(f"\033[{prev_lines}A\r\033[J")
-        write_tty("\033[?25h")
         tty_file.close()
-
-    if cancelled:
-        return None
-    return [item for item, is_sel in zip(items, selected) if is_sel]
 
 
 def apt_refresh_index(runner: Runner, failed_steps: list[str]) -> bool:
@@ -853,8 +1034,448 @@ def get_macos_updates(failed_steps: list[str]) -> list[UpdateItem]:
     return parse_softwareupdate_list(combined)
 
 
+def winget_refresh_index(winget_bin: str, failed_steps: list[str]) -> bool:
+    log_header("Checking winget Updates")
+    with StatusSpinner("Refreshing winget sources", slow_hint="still updating package sources") as sp:
+        res = run_cmd([winget_bin, "source", "update"], capture=True)
+        if res.returncode == 0:
+            sp.finish("Sources refreshed")
+            return True
+        sp.finish("Source refresh warning (continuing)", status="warn")
+    combined = strip_ansi_and_cr(f"{res.stdout}\n{res.stderr}").strip()
+    if combined:
+        print(combined, file=sys.stderr)
+    failed_steps.append("winget source update")
+    return True
+
+
+def _parse_fixed_width_table(
+    lines: Sequence[str],
+    required_headers: Sequence[str],
+) -> tuple[int, list[tuple[str, int, int | None]], int] | None:
+    """Locate a CLI table header + dashed rule and return (header_idx, [(col, start, end)], data_start)."""
+    for idx in range(len(lines) - 1):
+        header = lines[idx]
+        rule = lines[idx + 1].strip()
+        if len(rule) < 5 or not set(rule).issubset({"-", " "}):
+            continue
+        positions: list[tuple[str, int]] = []
+        ok = True
+        for col in required_headers:
+            m = re.search(rf"(?<!\S){re.escape(col)}(?!\S)", header)
+            if not m:
+                ok = False
+                break
+            positions.append((col, m.start()))
+        if not ok:
+            continue
+        for extra_col in ("Source", "Missing Dependencies", "Info"):
+            if extra_col in required_headers:
+                continue
+            m = re.search(rf"(?<!\S){re.escape(extra_col)}(?!\S)", header)
+            if m:
+                positions.append((extra_col, m.start()))
+        positions.sort(key=lambda pair: pair[1])
+        slices: list[tuple[str, int, int | None]] = []
+        for i, (col, start) in enumerate(positions):
+            end = positions[i + 1][1] if i + 1 < len(positions) else None
+            slices.append((col, start, end))
+        return idx, slices, idx + 2
+    return None
+
+
+def _slice_row_columns(line: str, slices: Sequence[tuple[str, int, int | None]]) -> dict[str, str]:
+    row: dict[str, str] = {}
+    for col, start, end in slices:
+        row[col] = (line[start:end] if end is not None else line[start:]).strip()
+    return row
+
+
+def parse_winget_upgrade_output(output: str) -> tuple[list[UpdateItem], list[str]]:
+    cleaned = strip_ansi_and_cr(output)
+    lines = cleaned.splitlines()
+    items: list[UpdateItem] = []
+    pinned: list[str] = []
+
+    def parse_table_at(start_lines: Sequence[str], *, is_pinned: bool) -> int:
+        parsed = _parse_fixed_width_table(start_lines, ("Name", "Id", "Version", "Available"))
+        if not parsed:
+            return len(start_lines)
+        _, slices, data_start = parsed
+        idx = data_start
+        while idx < len(start_lines):
+            raw = start_lines[idx]
+            stripped = raw.strip()
+            if not stripped:
+                break
+            if re.match(r"^\d+\s+upgrades?\s+available\.?$", stripped, flags=re.IGNORECASE):
+                break
+            if stripped.startswith("The following packages have an upgrade available"):
+                break
+            if "require explicit targeting" in stripped.lower():
+                break
+            if re.match(r"^\d+\s+package\(s\)\s+have\s+(pins|an?\s+explicit)", stripped, flags=re.IGNORECASE):
+                break
+            row = _slice_row_columns(raw, slices)
+            name = row.get("Name", "")
+            pkg_id = row.get("Id", "")
+            cur_ver = row.get("Version", "")
+            new_ver = row.get("Available", "")
+            source_col = row.get("Source", "")
+            if not pkg_id or not new_ver:
+                idx += 1
+                continue
+            if is_pinned:
+                pinned.append(pkg_id)
+            else:
+                detail = source_col if source_col and source_col.lower() != "winget" else ""
+                items.append(
+                    UpdateItem(
+                        source="WINGET",
+                        name=name or pkg_id,
+                        current=cur_ver or "?",
+                        target=new_ver,
+                        detail=detail,
+                        identifier=pkg_id,
+                    )
+                )
+            idx += 1
+        return idx
+
+    pinned_marker_idx: int | None = None
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        if "require explicit targeting" in low or "have pins that prevent upgrade" in low:
+            pinned_marker_idx = idx
+            break
+
+    if pinned_marker_idx is not None:
+        parse_table_at(lines[:pinned_marker_idx], is_pinned=False)
+        parse_table_at(lines[pinned_marker_idx + 1 :], is_pinned=True)
+    else:
+        cursor = parse_table_at(lines, is_pinned=False)
+        for idx in range(cursor, len(lines)):
+            low = lines[idx].lower()
+            if "require explicit targeting" in low or "have pins that prevent upgrade" in low:
+                parse_table_at(lines[idx + 1 :], is_pinned=True)
+                break
+
+    items.sort(key=lambda it: it.name.lower())
+    pinned = sorted(dict.fromkeys(pinned), key=str.lower)
+    return items, pinned
+
+
+def get_winget_updates(
+    winget_bin: str,
+    *,
+    include_unknown: bool = False,
+    failed_steps: list[str],
+) -> tuple[list[UpdateItem], list[str]]:
+    cmd = [winget_bin, "upgrade", "--accept-source-agreements"]
+    if include_unknown:
+        cmd.append("--include-unknown")
+    res = run_cmd(cmd, capture=True)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if res.returncode != 0 and "No installed package found" not in combined and "No applicable upgrade" not in combined:
+        log_err("Failed to inspect available winget updates.")
+        cleaned = strip_ansi_and_cr(combined).strip()
+        if cleaned:
+            print(cleaned, file=sys.stderr)
+        failed_steps.append("winget upgrade")
+        return [], []
+    return parse_winget_upgrade_output(combined)
+
+
+def is_antigravity_managed_by_winget(winget_bin: str | None) -> bool:
+    if not winget_bin:
+        return False
+    for pkg_id in WINGET_ANTIGRAVITY_IDS:
+        res = run_cmd(
+            [winget_bin, "list", "--id", pkg_id, "--exact", "--accept-source-agreements"],
+            capture=True,
+        )
+        if res.returncode == 0 and pkg_id.lower() in strip_ansi_and_cr(res.stdout).lower():
+            return True
+    return False
+
+
+def scoop_refresh_index(scoop_bin: str, failed_steps: list[str]) -> bool:
+    log_header("Checking Scoop Updates")
+    with StatusSpinner("Refreshing Scoop & buckets") as sp:
+        res = run_cmd([scoop_bin, "update"], capture=True)
+        if res.returncode == 0:
+            sp.finish("Buckets refreshed")
+            return True
+        sp.finish("Failed", status="err")
+    combined = strip_ansi_and_cr(f"{res.stdout}\n{res.stderr}").strip()
+    if combined:
+        print(combined, file=sys.stderr)
+    failed_steps.append("scoop update")
+    return False
+
+
+def parse_scoop_status_output(output: str) -> tuple[list[UpdateItem], list[str]]:
+    cleaned = strip_ansi_and_cr(output)
+    lines = cleaned.splitlines()
+    parsed = _parse_fixed_width_table(lines, ("Name", "Installed Version", "Latest Version"))
+    if not parsed:
+        return [], []
+    _, slices, data_start = parsed
+    items: list[UpdateItem] = []
+    held: list[str] = []
+    for raw in lines[data_start:]:
+        if not raw.strip():
+            continue
+        row = _slice_row_columns(raw, slices)
+        name = row.get("Name", "")
+        cur_ver = row.get("Installed Version", "")
+        new_ver = row.get("Latest Version", "")
+        info = row.get("Info", "")
+        if not name or not new_ver:
+            continue
+        if "held package" in info.lower():
+            held.append(name)
+            continue
+        items.append(
+            UpdateItem(
+                source="SCOOP",
+                name=name,
+                current=cur_ver or "?",
+                target=new_ver,
+                detail=info,
+            )
+        )
+    items.sort(key=lambda it: it.name.lower())
+    held.sort(key=str.lower)
+    return items, held
+
+
+def get_scoop_updates(scoop_bin: str, failed_steps: list[str]) -> tuple[list[UpdateItem], list[str]]:
+    res = run_cmd([scoop_bin, "status", "--local"], capture=True)
+    combined = f"{res.stdout}\n{res.stderr}"
+    if res.returncode != 0 and "everything is ok" not in combined.lower():
+        log_err("Failed to inspect available Scoop updates.")
+        cleaned = strip_ansi_and_cr(combined).strip()
+        if cleaned:
+            print(cleaned, file=sys.stderr)
+        failed_steps.append("scoop status")
+        return [], []
+    if "everything is ok" in combined.lower():
+        return [], []
+    return parse_scoop_status_output(combined)
+
+
+def get_scoop_cleanup_dirs() -> tuple[Path, Path]:
+    scoop_root = Path(os.environ.get("SCOOP", "") or (Path.home() / "scoop"))
+    apps_dir = scoop_root / "apps"
+    cache_dir = Path(os.environ.get("SCOOP_CACHE", "") or (scoop_root / "cache"))
+    return apps_dir, cache_dir
+
+
+def parse_choco_outdated_output(output: str) -> tuple[list[UpdateItem], list[str]]:
+    items: list[UpdateItem] = []
+    pinned: list[str] = []
+    for raw in strip_ansi_and_cr(output).splitlines():
+        line = raw.strip()
+        if not line or "|" not in line:
+            continue
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        name = parts[0].strip()
+        cur_ver = parts[1].strip()
+        new_ver = parts[2].strip()
+        is_pinned = len(parts) >= 4 and parts[3].strip().lower() == "true"
+        if not name or not new_ver:
+            continue
+        if is_pinned:
+            pinned.append(name)
+            continue
+        items.append(
+            UpdateItem(
+                source="CHOCO",
+                name=name,
+                current=cur_ver or "?",
+                target=new_ver,
+            )
+        )
+    items.sort(key=lambda it: it.name.lower())
+    pinned.sort(key=str.lower)
+    return items, pinned
+
+
+def get_choco_updates(choco_bin: str, failed_steps: list[str]) -> tuple[list[UpdateItem], list[str]]:
+    res = run_cmd([choco_bin, "outdated", "--limit-output"], capture=True)
+    if res.returncode not in (0, 2):
+        log_err("Failed to inspect available Chocolatey updates.")
+        combined = strip_ansi_and_cr(f"{res.stdout}\n{res.stderr}").strip()
+        if combined:
+            print(combined, file=sys.stderr)
+        failed_steps.append("choco outdated")
+        return [], []
+    return parse_choco_outdated_output(res.stdout)
+
+
+def find_powershell_bin() -> str | None:
+    for candidate in ("pwsh", "powershell.exe", "powershell"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def parse_windows_updates_json(output: str) -> list[UpdateItem]:
+    raw = strip_ansi_and_cr(output).strip()
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return []
+    if isinstance(data, dict):
+        entries = [data]
+    elif isinstance(data, list):
+        entries = data
+    else:
+        return []
+
+    items: list[UpdateItem] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        update_id = str(entry.get("Id") or "").strip()
+        title = str(entry.get("Title") or update_id).strip()
+        kb = str(entry.get("KB") or "").strip()
+        size_raw = entry.get("Size") or 0
+        requires_restart = bool(entry.get("RebootMayBeRequired"))
+        if not title:
+            continue
+        details: list[str] = []
+        try:
+            size_int = int(size_raw)
+        except (TypeError, ValueError):
+            size_int = 0
+        if size_int > 0:
+            details.append(format_bytes(size_int))
+        if requires_restart:
+            details.append("restart")
+        target = f"KB{kb.split(',')[0]}" if kb and not kb.upper().startswith("KB") else (kb or "update")
+        items.append(
+            UpdateItem(
+                source="WIN",
+                name=title,
+                current="",
+                target=target,
+                detail=", ".join(details),
+                identifier=update_id,
+                requires_restart=requires_restart,
+            )
+        )
+    return items
+
+
+def get_windows_updates(ps_bin: str, failed_steps: list[str]) -> list[UpdateItem]:
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "$s = New-Object -ComObject Microsoft.Update.Session; "
+        "$r = $s.CreateUpdateSearcher().Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\"); "
+        "$out = @(foreach ($u in $r.Updates) { "
+        "[pscustomobject]@{ "
+        "Id = [string]$u.Identity.UpdateID; "
+        "Title = [string]$u.Title; "
+        "KB = (@($u.KBArticleIDs) -join ','); "
+        "Size = [int64]$u.MaxDownloadSize; "
+        "RebootMayBeRequired = [bool]$u.RebootRequired "
+        "} }); "
+        "ConvertTo-Json -InputObject $out -Compress"
+    )
+    res = run_cmd([ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script], capture=True)
+    if res.returncode != 0:
+        log_err("Failed to query Windows Update.")
+        combined = strip_ansi_and_cr(f"{res.stdout}\n{res.stderr}").strip()
+        if combined:
+            print(combined, file=sys.stderr)
+        failed_steps.append("Windows Update check")
+        return []
+    return parse_windows_updates_json(res.stdout)
+
+
+def install_windows_updates(
+    ps_bin: str,
+    win_items: Sequence[UpdateItem],
+    failed_steps: list[str],
+) -> bool:
+    """Download and install selected Windows Updates via WUA COM. Returns True if reboot is required."""
+    ids = [it.identifier for it in win_items if it.identifier]
+    if not ids:
+        return False
+    ids_json = json.dumps(ids).replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"$wanted = @(ConvertFrom-Json '{ids_json}'); "
+        "$s = New-Object -ComObject Microsoft.Update.Session; "
+        "$r = $s.CreateUpdateSearcher().Search(\"IsInstalled=0 and Type='Software' and IsHidden=0\"); "
+        "$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl; "
+        "foreach ($u in $r.Updates) { "
+        "  if ($wanted -contains [string]$u.Identity.UpdateID) { "
+        "    if (-not $u.EulaAccepted) { $u.AcceptEula() } "
+        "    [void]$toInstall.Add($u) "
+        "  } "
+        "} "
+        "if ($toInstall.Count -eq 0) { "
+        "  Write-Output '{\"installed\":0,\"reboot\":false,\"resultCode\":2}'; exit 0 "
+        "} "
+        "$dl = $s.CreateUpdateDownloader(); $dl.Updates = $toInstall; [void]$dl.Download(); "
+        "$inst = $s.CreateUpdateInstaller(); $inst.Updates = $toInstall; $res = $inst.Install(); "
+        "[pscustomobject]@{ installed = $toInstall.Count; reboot = [bool]$res.RebootRequired; resultCode = [int]$res.ResultCode } "
+        "| ConvertTo-Json -Compress"
+    )
+    with StatusSpinner("Downloading & installing Windows Updates", slow_hint="this may take several minutes") as sp:
+        res = run_cmd([ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script], capture=True)
+        if res.returncode != 0:
+            sp.finish("Failed", status="err")
+            combined = strip_ansi_and_cr(f"{res.stdout}\n{res.stderr}").strip()
+            if combined:
+                print(combined, file=sys.stderr)
+            failed_steps.append("Windows Update install")
+            return False
+        try:
+            payload = json.loads(strip_ansi_and_cr(res.stdout).strip() or "{}")
+        except ValueError:
+            sp.finish("Completed (could not parse status)", status="warn")
+            return any(it.requires_restart for it in win_items)
+        result_code = int(payload.get("resultCode", 0))
+        reboot_req = bool(payload.get("reboot", False))
+        # WUA OperationResultCode: 2 = Succeeded, 3 = SucceededWithErrors
+        if result_code in (2, 3):
+            status = "ok" if result_code == 2 else "warn"
+            label = "Installed" if result_code == 2 else "Installed with warnings"
+            sp.finish(label, status=status)
+            return reboot_req
+        sp.finish(f"Failed (WUA result code {result_code})", status="err")
+        failed_steps.append("Windows Update install")
+        return reboot_req
+
+
+def is_windows_reboot_pending() -> tuple[bool, list[str]]:
+    if not IS_WINDOWS_RUNTIME:
+        return False, []
+    reasons: list[str] = []
+    checks = (
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending", "Component Based Servicing (RebootPending)"),
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired", "Windows Update (RebootRequired)"),
+    )
+    for subkey, label in checks:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, subkey):
+                reasons.append(label)
+        except OSError:
+            continue
+    return bool(reasons), reasons
+
+
 def format_update_item(item: UpdateItem) -> str:
-    tag = f"[{item.source}]".ljust(7)
+    tag = f"[{item.source}]".ljust(8)
     size_note = f" [{item.detail}]" if item.detail else ""
     ver_str = f"{item.current} -> {item.target}" if item.current else item.target
     return f"{tag} {item.name:<28} {ver_str}{size_note}"
@@ -902,6 +1523,20 @@ def find_antigravity_install_dir(os_name: str | None = None) -> Path | None:
             if candidate.is_dir():
                 return candidate
         return None
+    if os_name == "Windows":
+        win_candidates: list[Path] = []
+        for env_var in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"):
+            base = os.environ.get(env_var)
+            if not base:
+                continue
+            if env_var == "LOCALAPPDATA":
+                win_candidates.append(Path(base) / "Programs" / "Antigravity")
+            else:
+                win_candidates.append(Path(base) / "Antigravity")
+        for candidate in win_candidates:
+            if (candidate / "resources" / "app.asar").is_file():
+                return candidate
+        return None
     linux_dir = Path("/opt/antigravity")
     return linux_dir if (linux_dir / "resources" / "app.asar").is_file() else None
 
@@ -946,10 +1581,25 @@ def get_antigravity_macos_arch() -> str | None:
     return None
 
 
+def get_antigravity_windows_arch() -> tuple[str | None, str]:
+    raw_arch = (
+        os.environ.get("PROCESSOR_ARCHITEW6432")
+        or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or platform.machine()
+    ).lower()
+    if raw_arch in ("arm64", "aarch64"):
+        return "windows-arm", "Antigravity-arm64.exe"
+    if raw_arch in ("amd64", "x86_64"):
+        return "windows-x64", "Antigravity-x64.exe"
+    return None, "Antigravity-x64.exe"
+
+
 def get_antigravity_arch(os_name: str | None = None) -> tuple[str | None, str]:
     os_name = os_name or get_os_name()
     if os_name == "Darwin":
         return get_antigravity_macos_arch(), "Antigravity.dmg"
+    if os_name == "Windows":
+        return get_antigravity_windows_arch()
     return get_antigravity_linux_arch(), "Antigravity.tar.gz"
 
 
@@ -1011,12 +1661,13 @@ def get_antigravity_update(
     if parse_version_tuple(latest_ver) <= parse_version_tuple(installed):
         return None
 
+    detail = "dmg" if os_name == "Darwin" else ("exe" if os_name == "Windows" else "tarball")
     return UpdateItem(
         source="APP",
         name="antigravity",
         current=installed,
         target=latest_ver,
-        detail="dmg" if os_name == "Darwin" else "tarball",
+        detail=detail,
         download_url=download_url,
     )
 
@@ -1074,6 +1725,17 @@ def is_antigravity_running(
     os_name: str | None = None,
 ) -> bool:
     os_name = os_name or get_os_name()
+    if os_name == "Windows":
+        res = run_cmd(
+            ["tasklist", "/FI", f"IMAGENAME eq {ANTIGRAVITY_WIN_EXEC}", "/FO", "CSV", "/NH"],
+            capture=True,
+        )
+        if res.returncode != 0:
+            return False
+        for line in strip_ansi_and_cr(res.stdout).splitlines():
+            if line.strip().lower().startswith(f'"{ANTIGRAVITY_WIN_EXEC.lower()}"'):
+                return True
+        return False
     target_dir = install_dir if install_dir is not None else ANTIGRAVITY_DIR
     if os_name == "Darwin":
         pattern = f"^{re.escape(str(target_dir))}/Contents/MacOS/"
@@ -1081,6 +1743,51 @@ def is_antigravity_running(
         pattern = f"^{re.escape(str(target_dir))}/({'|'.join(ANTIGRAVITY_EXEC_NAMES)})([[:space:]]|$)"
     res = run_cmd(["pgrep", "-f", pattern], capture=True)
     return res.returncode == 0
+
+
+def install_antigravity_windows_update(
+    item: UpdateItem,
+    failed_steps: list[str],
+    *,
+    install_dir: Path | None = None,
+) -> bool:
+    """Download and run the Antigravity NSIS Windows installer silently (/S). Returns True if restart is needed."""
+    log_header(f"Updating Antigravity ({item.current} -> {item.target})")
+
+    if not item.download_url:
+        log_err("Missing Antigravity download URL.")
+        failed_steps.append("antigravity update")
+        return False
+
+    was_running = is_antigravity_running(install_dir=install_dir, os_name="Windows")
+    if was_running:
+        log_warn("Antigravity is currently running; close it if the installer cannot overwrite locked files.")
+
+    _, artifact_name = get_antigravity_windows_arch()
+    with tempfile.TemporaryDirectory(prefix="antigravity-update-") as tmp:
+        exe_path = Path(tmp) / artifact_name
+        log_info(f"Downloading Antigravity {item.target}...")
+        if not download_file(item.download_url, exe_path):
+            log_err("Failed to download Antigravity installer.")
+            failed_steps.append("antigravity download")
+            return False
+
+        with StatusSpinner(f"Running Antigravity {item.target} installer (silent)") as sp:
+            res = run_cmd([str(exe_path), "/S"])
+            if res.returncode == 0:
+                sp.finish("Installed")
+            else:
+                sp.finish(f"Failed (exit code {res.returncode})", status="err")
+        if res.returncode != 0:
+            log_err("Antigravity Windows installer failed.")
+            failed_steps.append("antigravity install")
+            return False
+
+    log_ok(f"Antigravity updated to {item.target}.")
+    if was_running or is_antigravity_running(install_dir=install_dir, os_name="Windows"):
+        log_warn(f"Antigravity is currently running; close and reopen it to launch {item.target}.")
+        return True
+    return False
 
 
 def parse_hdiutil_mount_point(plist_xml: str | bytes) -> Path | None:
@@ -1323,6 +2030,10 @@ def install_selected_updates(
     failed_steps: list[str],
     *,
     brew_bin: str | None = None,
+    winget_bin: str | None = None,
+    scoop_bin: str | None = None,
+    choco_bin: str | None = None,
+    ps_bin: str | None = None,
     greedy: bool = False,
     antigravity_dir: Path | None = None,
     os_name: str | None = None,
@@ -1334,9 +2045,13 @@ def install_selected_updates(
     cask_items = [it for it in selected if it.source == "CASK"]
     mas_items = [it for it in selected if it.source == "MAS"]
     macos_items = [it for it in selected if it.source == "MACOS"]
+    winget_items = [it for it in selected if it.source == "WINGET"]
+    scoop_items = [it for it in selected if it.source == "SCOOP"]
+    choco_items = [it for it in selected if it.source == "CHOCO"]
+    win_items = [it for it in selected if it.source == "WIN"]
     app_items = [it for it in selected if it.source == "APP"]
     app_restart_needed = False
-    macos_reboot_needed = False
+    os_reboot_needed = False
 
     if apt_items:
         log_header(f"Updating {len(apt_items)} Selected APT Package(s)")
@@ -1418,7 +2133,71 @@ def install_selected_updates(
         else:
             log_ok("Selected macOS updates installed.")
             if any(it.requires_restart for it in macos_items):
-                macos_reboot_needed = True
+                os_reboot_needed = True
+
+    if winget_items and winget_bin:
+        log_header(f"Updating {len(winget_items)} Selected winget Package(s)")
+        winget_ok = True
+        for item in winget_items:
+            pkg_id = item.identifier or item.name
+            log_info(f"Upgrading {item.name} ({pkg_id})...")
+            res = run_cmd(
+                [
+                    winget_bin,
+                    "upgrade",
+                    "--id",
+                    pkg_id,
+                    "--exact",
+                    "--silent",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                ]
+            )
+            # Winget returns 0 on success, -1978335189 (0x8A15002B) when no applicable update applies.
+            if res.returncode not in (0, -1978335189, 0x8A15002B):
+                log_err(f"winget upgrade failed for {pkg_id}.")
+                failed_steps.append(f"winget upgrade {pkg_id}")
+                winget_ok = False
+        if winget_ok:
+            log_ok("Selected winget packages updated.")
+
+    if scoop_items and scoop_bin:
+        log_header(f"Updating {len(scoop_items)} Selected Scoop App(s)")
+        names = [it.name for it in scoop_items]
+        res = run_cmd([scoop_bin, "update", *names])
+        if res.returncode != 0:
+            log_err("Scoop upgrade failed.")
+            failed_steps.append("scoop update")
+        else:
+            log_ok("Selected Scoop apps updated.")
+
+    if choco_items and choco_bin:
+        log_header(f"Updating {len(choco_items)} Selected Chocolatey Package(s)")
+        if not runner.is_root:
+            log_warn(
+                "Chocolatey upgrades require an Administrator terminal; "
+                "skipping selected Chocolatey packages."
+            )
+            failed_steps.append("choco upgrade (requires Administrator)")
+        else:
+            names = [it.name for it in choco_items]
+            res = run_cmd([choco_bin, "upgrade", "-y", *names])
+            if res.returncode != 0:
+                log_err("Chocolatey upgrade failed.")
+                failed_steps.append("choco upgrade")
+            else:
+                log_ok("Selected Chocolatey packages updated.")
+
+    if win_items and ps_bin:
+        log_header(f"Installing {len(win_items)} Selected Windows Update(s)")
+        if not runner.is_root:
+            log_warn(
+                "Installing Windows Updates requires an Administrator terminal; "
+                "skipping selected Windows Updates."
+            )
+            failed_steps.append("Windows Update install (requires Administrator)")
+        elif install_windows_updates(ps_bin, win_items, failed_steps):
+            os_reboot_needed = True
 
     for app_item in app_items:
         if app_item.name == "antigravity":
@@ -1429,6 +2208,9 @@ def install_selected_updates(
                     failed_steps.append("antigravity install")
                 elif install_antigravity_macos_update(app_item, runner, failed_steps, install_dir=target_dir):
                     app_restart_needed = True
+            elif os_name == "Windows":
+                if install_antigravity_windows_update(app_item, failed_steps, install_dir=target_dir):
+                    app_restart_needed = True
             else:
                 if install_antigravity_update(
                     app_item,
@@ -1438,7 +2220,7 @@ def install_selected_updates(
                 ):
                     app_restart_needed = True
 
-    return app_restart_needed, macos_reboot_needed
+    return app_restart_needed, os_reboot_needed
 
 
 def get_cleanup_items(
@@ -1446,7 +2228,10 @@ def get_cleanup_items(
     check_apt: bool = False,
     check_snap: bool = False,
     check_brew: bool = False,
+    check_scoop: bool = False,
     brew_bin: str | None = None,
+    scoop_apps_dir: Path | None = None,
+    scoop_cache_dir: Path | None = None,
     failed_steps: list[str],
 ) -> list[CleanupItem]:
     items: list[CleanupItem] = []
@@ -1575,6 +2360,74 @@ def get_cleanup_items(
             found = len(items) - brew_count_before
             sp.finish(f"{found} task(s) found" if found else "Nothing to clean")
 
+    if check_scoop:
+        with StatusSpinner("Scanning Scoop old versions & cache") as sp:
+            scoop_count_before = len(items)
+            default_apps, default_cache = get_scoop_cleanup_dirs()
+            apps_dir = scoop_apps_dir if scoop_apps_dir is not None else default_apps
+            cache_dir = scoop_cache_dir if scoop_cache_dir is not None else default_cache
+
+            if apps_dir.is_dir():
+                old_apps = 0
+                old_versions = 0
+                try:
+                    for app_dir in apps_dir.iterdir():
+                        if not app_dir.is_dir():
+                            continue
+                        current_link = app_dir / "current"
+                        current_target = None
+                        if current_link.exists():
+                            try:
+                                current_target = current_link.resolve()
+                            except OSError:
+                                current_target = None
+                        extra = 0
+                        for ver_dir in app_dir.iterdir():
+                            if not ver_dir.is_dir() or ver_dir.name == "current":
+                                continue
+                            if current_target is not None:
+                                try:
+                                    if ver_dir.resolve() == current_target:
+                                        continue
+                                except OSError:
+                                    pass
+                            extra += 1
+                        if extra > 0:
+                            old_apps += 1
+                            old_versions += extra
+                except OSError:
+                    old_apps = 0
+                    old_versions = 0
+                if old_versions > 0:
+                    items.append(
+                        CleanupItem(
+                            kind="scoop_cleanup",
+                            label=f"[SCOOP]  Remove {old_versions} old app version(s) across {old_apps} app(s)",
+                        )
+                    )
+
+            if cache_dir.is_dir():
+                cache_files = 0
+                cache_bytes = 0
+                try:
+                    for entry in cache_dir.iterdir():
+                        if entry.is_file():
+                            cache_files += 1
+                            cache_bytes += entry.stat().st_size
+                except OSError:
+                    cache_files = 0
+                    cache_bytes = 0
+                if cache_files > 0:
+                    items.append(
+                        CleanupItem(
+                            kind="scoop_cache",
+                            label=f"[SCOOP]  Clear Scoop download cache ({cache_files} file(s), {format_bytes(cache_bytes)})",
+                        )
+                    )
+
+            found = len(items) - scoop_count_before
+            sp.finish(f"{found} task(s) found" if found else "Nothing to clean")
+
     return items
 
 
@@ -1584,6 +2437,7 @@ def run_selected_cleanup(
     failed_steps: list[str],
     *,
     brew_bin: str | None = None,
+    scoop_bin: str | None = None,
 ) -> None:
     if not selected:
         log_info("No cleanup tasks selected.")
@@ -1623,18 +2477,42 @@ def run_selected_cleanup(
             if res.returncode != 0:
                 log_err("brew cleanup failed.")
                 failed_steps.append("brew cleanup")
+        elif item.kind == "scoop_cleanup" and scoop_bin:
+            log_info("Removing old Scoop app versions...")
+            res = run_cmd([scoop_bin, "cleanup", "*"])
+            if res.returncode != 0:
+                log_err("scoop cleanup failed.")
+                failed_steps.append("scoop cleanup")
+        elif item.kind == "scoop_cache" and scoop_bin:
+            log_info("Clearing Scoop download cache...")
+            res = run_cmd([scoop_bin, "cache", "rm", "*"])
+            if res.returncode != 0:
+                log_err("scoop cache rm failed.")
+                failed_steps.append("scoop cache rm")
 
 
 def check_reboot_required(
     *,
     os_name: str | None = None,
     macos_reboot_needed: bool = False,
+    windows_reboot_needed: bool = False,
 ) -> bool:
     os_name = os_name or get_os_name()
     log_header("Reboot Status")
     if os_name == "Darwin":
         if macos_reboot_needed:
             log_warn("System restart is REQUIRED to complete macOS updates.")
+            return True
+        log_ok("No reboot required.")
+        return False
+    if os_name == "Windows":
+        reg_pending, reasons = is_windows_reboot_pending()
+        if windows_reboot_needed or reg_pending:
+            log_warn("System restart is REQUIRED to complete Windows updates.")
+            if reasons:
+                log_info("Pending reboot indicator(s):")
+                for reason in reasons:
+                    print(f"  - {reason}")
             return True
         log_ok("No reboot required.")
         return False
@@ -1688,6 +2566,11 @@ def print_summary(
             print(
                 f"{C.bold}{C.yellow}Action needed:{C.reset} Restart your Mac when ready "
                 f"(Apple menu > Restart, or {C.bold}sudo shutdown -r now{C.reset})."
+            )
+        elif os_name == "Windows":
+            print(
+                f"{C.bold}{C.yellow}Action needed:{C.reset} Restart your PC when ready "
+                f"(Start > Power > Restart, or {C.bold}shutdown /r /t 0{C.reset})."
             )
         else:
             print(
@@ -1911,7 +2794,7 @@ def run_self_update(
         except OSError:
             original_shebang = None
 
-    needs_root = not runner.is_root and (
+    needs_root = (not IS_WINDOWS_RUNTIME) and (not runner.is_root) and (
         not os.access(target_path.parent, os.W_OK)
         or (target_path.exists() and target_path.stat().st_uid != os.geteuid())
     )
@@ -1974,7 +2857,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         prog="update-system",
         description=(
             "Interactively select which system packages and apps to update "
-            "(APT/Snap on Linux; Homebrew/MAS/softwareupdate on macOS; plus Antigravity), "
+            "(APT/Snap on Linux; Homebrew/MAS/softwareupdate on macOS; "
+            "winget/Scoop/Chocolatey/Windows Update on Windows; plus Antigravity), "
             "choose cleanup tasks, and check reboot status."
         ),
     )
@@ -2001,7 +2885,7 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument(
         "--no-clean",
         action="store_true",
-        help="Skip cleanup checks (autoremove, cache clean, old Snap revisions)",
+        help="Skip cleanup checks (autoremove, cache clean, old Snap revisions, Scoop cleanup)",
     )
     parser.add_argument(
         "--no-antigravity",
@@ -2018,6 +2902,16 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Skip checking or installing macOS softwareupdate system updates",
     )
+    parser.add_argument(
+        "--include-unknown",
+        action="store_true",
+        help="Include winget packages with unknown installed versions (Windows)",
+    )
+    parser.add_argument(
+        "--no-winupdate",
+        action="store_true",
+        help="Skip checking or installing Windows Update OS updates (Windows)",
+    )
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--apt-only", action="store_true", help="Only check/update/clean APT packages (Linux)")
     scope.add_argument("--snap-only", action="store_true", help="Only check/update/clean Snap applications (Linux)")
@@ -2032,6 +2926,14 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         action="store_true",
         help="Only check/update macOS system updates via softwareupdate (macOS)",
     )
+    scope.add_argument("--winget-only", action="store_true", help="Only check/update winget packages (Windows)")
+    scope.add_argument("--scoop-only", action="store_true", help="Only check/update/clean Scoop apps (Windows)")
+    scope.add_argument("--choco-only", action="store_true", help="Only check/update Chocolatey packages (Windows)")
+    scope.add_argument(
+        "--winupdate-only",
+        action="store_true",
+        help="Only check/update Windows Update OS updates (Windows)",
+    )
     scope.add_argument("--antigravity-only", action="store_true", help="Only check/update Antigravity")
     scope.add_argument(
         "--self-update",
@@ -2043,6 +2945,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         parser.error("Cannot combine --antigravity-only and --no-antigravity.")
     if args.macos_only and args.no_macos:
         parser.error("Cannot combine --macos-only and --no-macos.")
+    if args.winupdate_only and args.no_winupdate:
+        parser.error("Cannot combine --winupdate-only and --no-winupdate.")
     return args
 
 
@@ -2070,7 +2974,9 @@ def main(argv: Sequence[str]) -> int:
 
     failed_steps: list[str] = []
     os_name = get_os_name()
+    is_linux = os_name == "Linux"
     is_macos = os_name == "Darwin"
+    is_windows = os_name == "Windows"
 
     scoped_only = any(
         (
@@ -2079,20 +2985,28 @@ def main(argv: Sequence[str]) -> int:
             args.brew_only,
             args.mas_only,
             args.macos_only,
+            args.winget_only,
+            args.scoop_only,
+            args.choco_only,
+            args.winupdate_only,
             args.antigravity_only,
         )
     )
 
-    run_apt = (not is_macos) and (args.apt_only or not scoped_only)
-    run_snap = (not is_macos) and (args.snap_only or not scoped_only)
+    run_apt = is_linux and (args.apt_only or not scoped_only)
+    run_snap = is_linux and (args.snap_only or not scoped_only)
     run_brew = is_macos and (args.brew_only or not scoped_only)
     run_mas = is_macos and (args.mas_only or not scoped_only)
     run_macos = is_macos and (not args.no_macos) and (args.macos_only or not scoped_only)
+    run_winget = is_windows and (args.winget_only or not scoped_only)
+    run_scoop = is_windows and (args.scoop_only or not scoped_only)
+    run_choco = is_windows and (args.choco_only or not scoped_only)
+    run_winupdate = is_windows and (not args.no_winupdate) and (args.winupdate_only or not scoped_only)
     run_antigravity = (not args.no_antigravity) and (args.antigravity_only or not scoped_only)
 
-    if is_macos and args.apt_only:
+    if (not is_linux) and args.apt_only:
         log_warn("APT is only supported on Linux; skipping.")
-    if is_macos and args.snap_only:
+    if (not is_linux) and args.snap_only:
         log_warn("Snap is only supported on Linux; skipping.")
     if (not is_macos) and args.brew_only:
         log_warn("Homebrew support in update-system is scoped to macOS; skipping.")
@@ -2100,6 +3014,14 @@ def main(argv: Sequence[str]) -> int:
         log_warn("Mac App Store (mas) is only supported on macOS; skipping.")
     if (not is_macos) and args.macos_only:
         log_warn("macOS softwareupdate is only supported on macOS; skipping.")
+    if (not is_windows) and args.winget_only:
+        log_warn("winget is only supported on Windows; skipping.")
+    if (not is_windows) and args.scoop_only:
+        log_warn("Scoop is only supported on Windows; skipping.")
+    if (not is_windows) and args.choco_only:
+        log_warn("Chocolatey is only supported on Windows; skipping.")
+    if (not is_windows) and args.winupdate_only:
+        log_warn("Windows Update is only supported on Windows; skipping.")
 
     has_apt = bool(shutil.which("apt-get")) if run_apt else False
     has_snap = bool(shutil.which("snap")) if run_snap else False
@@ -2107,17 +3029,35 @@ def main(argv: Sequence[str]) -> int:
     has_brew = bool(brew_bin) if run_brew else False
     has_mas = bool(shutil.which("mas")) if run_mas else False
     has_macos = bool(shutil.which("softwareupdate")) if run_macos else False
+    winget_bin = shutil.which("winget") if (run_winget or (is_windows and run_antigravity)) else None
+    has_winget = bool(winget_bin) if run_winget else False
+    scoop_bin = shutil.which("scoop") if run_scoop else False
+    has_scoop = bool(scoop_bin) if run_scoop else False
+    choco_bin = shutil.which("choco") if run_choco else False
+    has_choco = bool(choco_bin) if run_choco else False
+    ps_bin = find_powershell_bin() if run_winupdate else None
+    has_winupdate = bool(ps_bin) if run_winupdate else False
 
     antigravity_dir = find_antigravity_install_dir(os_name) if run_antigravity else None
     has_antigravity = False
-    agy_brew_managed = False
+    agy_pkg_managed = False
     if run_antigravity and antigravity_dir is not None:
         if is_macos and brew_bin:
             with StatusSpinner("Checking if Antigravity is Homebrew-managed") as sp:
-                agy_brew_managed = is_antigravity_managed_by_brew(brew_bin)
-                sp.finish("Managed by Homebrew Cask" if agy_brew_managed else "Standalone .app", status="info")
-        if agy_brew_managed:
-            log_info("Antigravity is managed by Homebrew Cask; skipping direct .dmg check.")
+                agy_pkg_managed = is_antigravity_managed_by_brew(brew_bin)
+                sp.finish("Managed by Homebrew Cask" if agy_pkg_managed else "Standalone .app", status="info")
+            if agy_pkg_managed:
+                log_info("Antigravity is managed by Homebrew Cask; skipping direct .dmg check.")
+            else:
+                has_antigravity = True
+        elif is_windows and winget_bin:
+            with StatusSpinner("Checking if Antigravity is winget-managed") as sp:
+                agy_pkg_managed = is_antigravity_managed_by_winget(winget_bin)
+                sp.finish("Managed by winget" if agy_pkg_managed else "Standalone install", status="info")
+            if agy_pkg_managed:
+                log_info("Antigravity is managed by winget; skipping direct .exe check.")
+            else:
+                has_antigravity = True
         else:
             has_antigravity = True
 
@@ -2143,13 +3083,47 @@ def main(argv: Sequence[str]) -> int:
         has_mas = False
     if run_macos and not has_macos:
         log_warn("softwareupdate not found; skipping macOS system updates.")
-    if args.antigravity_only and not has_antigravity and not agy_brew_managed:
+    if run_winget and not has_winget:
+        log_warn("winget not found; skipping winget.")
+    if run_scoop and not has_scoop:
+        if args.scoop_only:
+            log_warn("scoop not found; skipping Scoop.")
+        else:
+            log_info("scoop not found; skipping Scoop.")
+    elif has_scoop and runner.is_root:
+        log_warn("Scoop discourages running as Administrator; skipping Scoop.")
+        has_scoop = False
+    if run_choco and not has_choco:
+        if args.choco_only:
+            log_warn("choco not found; skipping Chocolatey.")
+        else:
+            log_info("choco not found; skipping Chocolatey.")
+    if run_winupdate and not has_winupdate:
+        log_warn("PowerShell not found; skipping Windows Update.")
+    if args.antigravity_only and not has_antigravity and not agy_pkg_managed:
         missing_hint = os.environ.get("ANTIGRAVITY_DIR") or (
-            "/Applications/Antigravity.app" if is_macos else str(ANTIGRAVITY_DIR)
+            "/Applications/Antigravity.app"
+            if is_macos
+            else (
+                r"%LOCALAPPDATA%\Programs\Antigravity"
+                if is_windows
+                else str(ANTIGRAVITY_DIR)
+            )
         )
         log_warn(f"Antigravity not found at {missing_hint}; skipping.")
 
-    if not (has_apt or has_snap or has_brew or has_mas or has_macos or has_antigravity):
+    if not (
+        has_apt
+        or has_snap
+        or has_brew
+        or has_mas
+        or has_macos
+        or has_winget
+        or has_scoop
+        or has_choco
+        or has_winupdate
+        or has_antigravity
+    ):
         log_err("No supported package managers or apps found to check.")
         return 1
 
@@ -2157,6 +3131,9 @@ def main(argv: Sequence[str]) -> int:
     updates: list[UpdateItem] = []
     kept_back: list[str] = []
     pinned_brew: list[str] = []
+    pinned_winget: list[str] = []
+    held_scoop: list[str] = []
+    pinned_choco: list[str] = []
 
     if has_apt:
         apt_ready = apt_refresh_index(runner, failed_steps)
@@ -2246,6 +3223,68 @@ def main(argv: Sequence[str]) -> int:
                 sp.finish("Up to date")
         updates.extend(macos_updates)
 
+    if has_winget and winget_bin:
+        winget_refresh_index(winget_bin, failed_steps)
+        winget_failed_before = len(failed_steps)
+        with StatusSpinner("Checking outdated winget packages", slow_hint="still querying winget") as sp:
+            winget_updates, pinned_winget = get_winget_updates(
+                winget_bin,
+                include_unknown=args.include_unknown,
+                failed_steps=failed_steps,
+            )
+            if len(failed_steps) > winget_failed_before:
+                sp.finish("Failed", status="err")
+            elif winget_updates:
+                sp.finish(f"{len(winget_updates)} package(s) available")
+            else:
+                sp.finish("Up to date")
+        updates.extend(winget_updates)
+
+    scoop_ready = False
+    if has_scoop and scoop_bin:
+        scoop_ready = scoop_refresh_index(scoop_bin, failed_steps)
+        if scoop_ready:
+            scoop_failed_before = len(failed_steps)
+            with StatusSpinner("Checking outdated Scoop apps") as sp:
+                scoop_updates, held_scoop = get_scoop_updates(scoop_bin, failed_steps)
+                if len(failed_steps) > scoop_failed_before:
+                    sp.finish("Failed", status="err")
+                elif scoop_updates:
+                    sp.finish(f"{len(scoop_updates)} app(s) available")
+                else:
+                    sp.finish("Up to date")
+            updates.extend(scoop_updates)
+
+    if has_choco and choco_bin:
+        log_header("Checking Chocolatey Updates")
+        choco_failed_before = len(failed_steps)
+        with StatusSpinner("Checking outdated Chocolatey packages") as sp:
+            choco_updates, pinned_choco = get_choco_updates(choco_bin, failed_steps)
+            if len(failed_steps) > choco_failed_before:
+                sp.finish("Failed", status="err")
+            elif choco_updates:
+                sp.finish(f"{len(choco_updates)} package(s) available")
+            else:
+                sp.finish("Up to date")
+        updates.extend(choco_updates)
+
+    if has_winupdate and ps_bin:
+        log_header("Checking Windows Updates")
+        win_failed_before = len(failed_steps)
+        with StatusSpinner(
+            "Querying Windows Update",
+            slow_hint="can take 15-60s; use --no-winupdate to skip",
+            slow_after_sec=4.0,
+        ) as sp:
+            win_updates = get_windows_updates(ps_bin, failed_steps)
+            if len(failed_steps) > win_failed_before:
+                sp.finish("Failed", status="err")
+            elif win_updates:
+                sp.finish(f"{len(win_updates)} update(s) available")
+            else:
+                sp.finish("Up to date")
+        updates.extend(win_updates)
+
     if has_antigravity and antigravity_dir is not None:
         log_header("Checking Antigravity Updates")
         agy_failed_before = len(failed_steps)
@@ -2268,8 +3307,14 @@ def main(argv: Sequence[str]) -> int:
         log_info(f"APT packages kept back (e.g. phased/held): {', '.join(kept_back)}")
     if pinned_brew:
         log_info(f"Homebrew formulae pinned (skipped): {', '.join(pinned_brew)}")
+    if pinned_winget:
+        log_info(f"winget packages pinned/requiring explicit target (skipped): {', '.join(pinned_winget)}")
+    if held_scoop:
+        log_info(f"Scoop apps held (skipped): {', '.join(held_scoop)}")
+    if pinned_choco:
+        log_info(f"Chocolatey packages pinned (skipped): {', '.join(pinned_choco)}")
 
-    can_clean = has_apt or has_snap or has_brew
+    can_clean = has_apt or has_snap or has_brew or has_scoop
 
     if args.dry_run:
         log_header("Available Updates (Dry Run)")
@@ -2284,6 +3329,7 @@ def main(argv: Sequence[str]) -> int:
                 check_apt=has_apt and apt_ready,
                 check_snap=has_snap and snap_ready,
                 check_brew=has_brew and brew_ready,
+                check_scoop=has_scoop and scoop_ready,
                 brew_bin=brew_bin,
                 failed_steps=failed_steps,
             )
@@ -2306,7 +3352,7 @@ def main(argv: Sequence[str]) -> int:
         return 1 if failed_steps else 0
 
     app_restart_needed = False
-    macos_reboot_needed = False
+    os_reboot_needed = False
     if updates:
         if args.auto_all:
             selected_updates = list(updates)
@@ -2326,11 +3372,15 @@ def main(argv: Sequence[str]) -> int:
             log_info(
                 "Selected for update: " + ", ".join(f"{it.name} ({it.source})" for it in selected_updates)
             )
-            app_restart_needed, macos_reboot_needed = install_selected_updates(
+            app_restart_needed, os_reboot_needed = install_selected_updates(
                 selected_updates,
                 runner,
                 failed_steps,
                 brew_bin=brew_bin,
+                winget_bin=winget_bin,
+                scoop_bin=scoop_bin,
+                choco_bin=choco_bin,
+                ps_bin=ps_bin,
                 greedy=args.greedy,
                 antigravity_dir=antigravity_dir,
                 os_name=os_name,
@@ -2346,6 +3396,7 @@ def main(argv: Sequence[str]) -> int:
             check_apt=has_apt and apt_ready,
             check_snap=has_snap and snap_ready,
             check_brew=has_brew and brew_ready,
+            check_scoop=has_scoop and scoop_ready,
             brew_bin=brew_bin,
             failed_steps=failed_steps,
         )
@@ -2364,12 +3415,22 @@ def main(argv: Sequence[str]) -> int:
                     default_selected=False,
                 )
             if selected_cleanup:
-                run_selected_cleanup(selected_cleanup, runner, failed_steps, brew_bin=brew_bin)
+                run_selected_cleanup(
+                    selected_cleanup,
+                    runner,
+                    failed_steps,
+                    brew_bin=brew_bin,
+                    scoop_bin=scoop_bin,
+                )
             else:
                 log_header("Cleanup")
                 log_info("Cleanup skipped.")
 
-    reboot_req = check_reboot_required(os_name=os_name, macos_reboot_needed=macos_reboot_needed)
+    reboot_req = check_reboot_required(
+        os_name=os_name,
+        macos_reboot_needed=os_reboot_needed if is_macos else False,
+        windows_reboot_needed=os_reboot_needed if is_windows else False,
+    )
     print_summary(
         elapsed_sec=time.monotonic() - start_time,
         dry_run=False,
