@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-21
+
+### Fixed
+- `install.sh`: Automatically install `python3` via `apt-get` on minimal Ubuntu/Debian systems when Python `3.10+` is missing.
+- `install.sh` & `.deb` package: Prefer system `/usr/bin/python3` when available, fall back to resolved version-manager interpreters (`pyenv`, `conda`, `mise`, `asdf`, `uv`), and pin the concrete Python path in the installed shebang so switching environments never breaks `update-system`.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

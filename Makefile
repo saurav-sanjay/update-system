@@ -39,6 +39,7 @@ deb: lint
 		"$(DEB_ROOT)/usr/bin" \
 		"$(DEB_ROOT)/usr/share/doc/update-system"
 	install -m 0755 bin/update-system "$(DEB_ROOT)/usr/bin/update-system"
+	sed -i '1s|^#!.*|#!/usr/bin/python3|' "$(DEB_ROOT)/usr/bin/update-system"
 	install -m 0644 README.md CHANGELOG.md "$(DEB_ROOT)/usr/share/doc/update-system/"
 	install -m 0644 LICENSE "$(DEB_ROOT)/usr/share/doc/update-system/copyright"
 	{ \

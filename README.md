@@ -25,7 +25,7 @@ Zero external Python dependencies. Works out of the box with standard Python 3.1
 ## Requirements
 
 - **OS**: Ubuntu 22.04 LTS / 24.04 LTS / 26.04 LTS or Debian-based Linux (`apt-get`)
-- **Python**: Python `3.10` or newer (standard library only; no `pip` packages needed)
+- **Python**: Python `3.10+` (standard library only; `install.sh` prefers system `/usr/bin/python3`, falls back to active version managers like `pyenv`/`conda`/`mise`/`uv` by pinning the resolved interpreter path, and installs `python3` automatically via `apt` if missing)
 - **Optional**: `snapd` (for Snap updates), `curl` (for progress-bar downloads when updating Antigravity; falls back to `urllib` if absent), `sudo`
 
 ---
@@ -48,11 +48,11 @@ curl -fsSL https://raw.githubusercontent.com/saurav-sanjay/update-system/main/in
 
 ### Debian / Ubuntu `.deb` Package
 
-Download `update-system_1.0.0_all.deb` from the **Releases** page and install with `apt`:
+Download `update-system_1.0.1_all.deb` from the **Releases** page and install with `apt`:
 
 ```bash
-curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.0.0/update-system_1.0.0_all.deb
-sudo apt install ./update-system_1.0.0_all.deb
+curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.0.1/update-system_1.0.1_all.deb
+sudo apt install ./update-system_1.0.1_all.deb
 ```
 
 Remove anytime with `sudo apt remove update-system`.

@@ -423,11 +423,18 @@ class UpdateSystemTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 prefix_dir = Path(tmp) / "bin"
+                shim_dir = Path(tmp) / "shims"
+                shim_dir.mkdir()
+                # Simulate an active version-manager shim pointing to an incompatible Python (< 3.10)
+                fake_py = shim_dir / "python3"
+                fake_py.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                fake_py.chmod(0o755)
+
                 install_script = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
                 uninstall_script = REPO_ROOT / "uninstall.sh"
                 env = os.environ.copy()
                 env["UPDATE_SYSTEM_URL"] = f"http://127.0.0.1:{port}/bin/update-system"
-                env["PATH"] = f"{prefix_dir}:{env.get('PATH', '')}"
+                env["PATH"] = f"{shim_dir}:{prefix_dir}:{env.get('PATH', '')}"
 
                 res = subprocess.run(
                     ["bash", "-s", "--", "--prefix", str(prefix_dir)],
@@ -440,7 +447,19 @@ class UpdateSystemTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                 installed = prefix_dir / "update-system"
                 self.assertTrue(installed.is_file())
+                self.assertEqual(installed.read_text(encoding="utf-8").splitlines()[0], "#!/usr/bin/python3")
                 self.assertIn(f"update-system {self.mod.__version__}", res.stdout)
+
+                # Running installed CLI must still succeed even with the incompatible shim first on PATH
+                run_res = subprocess.run(
+                    [str(installed), "--version"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
+                self.assertEqual(run_res.stdout.strip(), f"update-system {self.mod.__version__}")
 
                 un_res = subprocess.run(
                     ["bash", str(uninstall_script), "--prefix", str(prefix_dir)],
@@ -475,6 +494,10 @@ class UpdateSystemTests(unittest.TestCase):
                 check=True,
             )
             self.assertIn("./usr/bin/update-system", contents.stdout)
+            extract_dir = Path(tmp) / "deb_extract"
+            subprocess.run(["dpkg-deb", "-x", str(deb_path), str(extract_dir)], check=True)
+            deb_bin = extract_dir / "usr" / "bin" / "update-system"
+            self.assertEqual(deb_bin.read_text(encoding="utf-8").splitlines()[0], "#!/usr/bin/python3")
 
 
 if __name__ == "__main__":

@@ -31,7 +31,7 @@ import urllib.request
 
 T = TypeVar("T")
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
 REBOOT_REQUIRED_FILE = Path("/var/run/reboot-required")
