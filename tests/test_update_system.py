@@ -148,6 +148,7 @@ class UpdateSystemTests(unittest.TestCase):
             ["--brew-only", "--mas-only"],
             ["--macos-only", "--no-macos"],
             ["--antigravity-only", "--no-antigravity"],
+            ["--self-update", "--brew-only"],
         ):
             res = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), *bad_args],
@@ -886,6 +887,82 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertIn("Querying Apple Software Update", tty_out)
         self.assertIn("use --no-macos to skip", tty_out)
         self.assertIn("1 update(s) available", tty_out)
+
+    def test_self_update_parsing_notes_and_standalone_replace(self) -> None:
+        release_json = json.dumps(
+            {
+                "tag_name": "v9.9.9",
+                "html_url": "https://github.com/saurav-sanjay/update-system/releases/tag/v9.9.9",
+                "body": (
+                    "# Release Notes — v9.9.9\n\n"
+                    "**Release Date:** 2026-12-22\n"
+                    "## Highlights\n"
+                    "- **Faster checks**: Cut startup time in half.\n"
+                    "- Added new widgets.\n"
+                    "---\n"
+                    "## Installation\n"
+                    "curl ...\n"
+                ),
+            }
+        )
+        info = self.mod.parse_self_release_json(release_json, current_version="1.1.1")
+        self.assertIsNotNone(info)
+        assert info is not None
+        self.assertEqual(info.latest, "9.9.9")
+        self.assertEqual(info.tag, "v9.9.9")
+        highlights = self.mod.summarize_release_notes(info.notes, max_lines=5)
+        self.assertEqual(highlights, ["Faster checks: Cut startup time in half.", "Added new widgets."])
+
+        # Same or older version returns None
+        self.assertIsNone(self.mod.parse_self_release_json(release_json, current_version="9.9.9"))
+        self.assertIsNone(self.mod.parse_self_release_json(release_json, current_version="10.0.0"))
+
+        # Shebang preservation and verification
+        new_script = '#!/usr/bin/env python3\n__version__ = "9.9.9"\nprint("ok")\n'
+        self.assertIsNone(self.mod.verify_downloaded_script(new_script, "9.9.9"))
+        self.assertIsNotNone(self.mod.verify_downloaded_script(new_script, "8.0.0"))
+        self.assertIsNotNone(self.mod.verify_downloaded_script("def broken(:\n", "9.9.9"))
+        preserved = self.mod.replace_script_shebang(new_script, "#!/opt/homebrew/bin/python3")
+        self.assertEqual(preserved.splitlines()[0], "#!/opt/homebrew/bin/python3")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "update-system"
+            target.write_text('#!/opt/homebrew/bin/python3\n__version__ = "1.1.1"\n', encoding="utf-8")
+            target.chmod(0o755)
+            mode, resolved_target, _ = self.mod.detect_self_install_mode(target)
+            self.assertEqual(mode, "standalone")
+            self.assertEqual(resolved_target, target)
+
+            orig_check = self.mod.check_self_update
+            orig_download = self.mod.download_file
+            self.mod.check_self_update = lambda **kw: info
+            self.mod.download_file = lambda url, dest: bool(dest.write_text(new_script, encoding="utf-8") or True)
+            try:
+                rc_dry = self.mod.run_self_update(self.mod.Runner(), dry_run=True, script_path=target)
+                self.assertEqual(rc_dry, 0)
+                self.assertIn('__version__ = "1.1.1"', target.read_text(encoding="utf-8"))
+
+                rc = self.mod.run_self_update(self.mod.Runner(), dry_run=False, script_path=target)
+                self.assertEqual(rc, 0)
+                updated_text = target.read_text(encoding="utf-8")
+                self.assertEqual(updated_text.splitlines()[0], "#!/opt/homebrew/bin/python3")
+                self.assertIn('__version__ = "9.9.9"', updated_text)
+                self.assertEqual(target.stat().st_mode & 0o755, 0o755)
+            finally:
+                self.mod.check_self_update = orig_check
+                self.mod.download_file = orig_download
+
+            # Git symlink mode refuses overwrite and prints git pull hint
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / ".git").mkdir(parents=True)
+            (fake_repo / "bin").mkdir()
+            repo_bin = fake_repo / "bin" / "update-system"
+            repo_bin.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            link_path = Path(tmp) / "link-bin"
+            link_path.symlink_to(repo_bin)
+            mode_link, _, repo_root = self.mod.detect_self_install_mode(link_path)
+            self.assertEqual(mode_link, "git_link")
+            self.assertEqual(repo_root, fake_repo)
 
 
 if __name__ == "__main__":

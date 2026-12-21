@@ -69,11 +69,11 @@ curl -fsSL https://raw.githubusercontent.com/saurav-sanjay/update-system/main/in
 
 ### Debian / Ubuntu `.deb` Package
 
-Download `update-system_1.1.1_all.deb` from the **Releases** page and install with `apt`:
+Download `update-system_1.2.0_all.deb` from the **Releases** page and install with `apt`:
 
 ```bash
-curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.1.1/update-system_1.1.1_all.deb
-sudo apt install ./update-system_1.1.1_all.deb
+curl -fLO https://github.com/saurav-sanjay/update-system/releases/download/v1.2.0/update-system_1.2.0_all.deb
+sudo apt install ./update-system_1.2.0_all.deb
 ```
 
 Remove anytime with `sudo apt remove update-system`.
@@ -146,6 +146,7 @@ update-system
 | `--greedy` | Include auto-updating and `:latest` Homebrew casks (macOS) |
 | `--antigravity-only` | Only check and update Antigravity |
 | `--no-antigravity` | Skip checking or updating Antigravity even if installed |
+| `--self-update` | Check for and install a newer release of `update-system` itself (preserving your pinned Python shebang; detects git-link and `.deb` installs) |
 | `-h`, `--help` | Show help message and exit |
 
 ### Environment Variables
@@ -153,6 +154,7 @@ update-system
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `ANTIGRAVITY_DIR` | `/opt/antigravity` (Linux) / `/Applications/Antigravity.app` (macOS) | Override the Antigravity installation directory |
+| `UPDATE_SYSTEM_NO_UPDATE_CHECK` | *(unset)* | Set to `1` to disable the background check/notice for newer `update-system` releases |
 | `NO_COLOR` | *(unset)* | Disable ANSI color output when set to any non-empty value |
 
 ---
@@ -215,7 +217,7 @@ make test   # Run unit and pseudo-terminal UI tests
 
 ## Versioning & Changelog
 
-This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.1.1.md](docs/releases/v1.1.1.md) for release history and notes.
+This project follows [Semantic Versioning](https://semver.org/). See [CHANGELOG.md](CHANGELOG.md) and [docs/releases/v1.2.0.md](docs/releases/v1.2.0.md) for release history and notes.
 
 ## License
 

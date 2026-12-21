@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- `--self-update` flag (also supports `--dry-run` / `-n`): checks GitHub's latest release, displays release-note highlights and the full release URL, detects install layout (standalone copy, git symlink/checkout, or `.deb` package), verifies shebang + syntax + version on downloaded scripts, preserves your pinned Python shebang, and atomically replaces standalone installs (elevating via `sudo` only when required).
+- Non-blocking background release check during normal and `--dry-run` runs that prints an end-of-run notice with release-note highlights and the right upgrade command whenever a newer `update-system` release is available.
+- `UPDATE_SYSTEM_NO_UPDATE_CHECK=1` environment variable to opt out of passive update checks.
+- Unit tests for release JSON parsing, release-note summarization, shebang preservation, script verification, dry-run/replace flows, and git-symlink detection.
+
 ## [1.1.1] - 2026-12-21
 
 ### Added

@@ -34,7 +34,7 @@ import urllib.request
 
 T = TypeVar("T")
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 
 APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
 REBOOT_REQUIRED_FILE = Path("/var/run/reboot-required")
@@ -46,6 +46,8 @@ ANTIGRAVITY_ASAR = ANTIGRAVITY_DIR / "resources" / "app.asar"
 ANTIGRAVITY_EXEC_NAMES = ("antigravity", "antigravity-app")
 ANTIGRAVITY_DOWNLOAD_PAGE = "https://antigravity.google/download"
 BREW_FALLBACK_PATHS = ("/opt/homebrew/bin/brew", "/usr/local/bin/brew")
+SELF_DEFAULT_REPO = "saurav-sanjay/update-system"
+SELF_REPO = os.environ.get("UPDATE_SYSTEM_REPO", SELF_DEFAULT_REPO).strip() or SELF_DEFAULT_REPO
 
 
 def get_os_name() -> str:
@@ -90,6 +92,15 @@ class CleanupItem:
     label: str
     target: str = ""
     revision: str = ""
+
+
+@dataclass(frozen=True)
+class SelfUpdateInfo:
+    current: str
+    latest: str
+    tag: str
+    html_url: str
+    notes: str = ""
 
 
 def log_header(msg: str) -> None:
@@ -1685,6 +1696,279 @@ def print_summary(
             )
 
 
+def is_valid_repo_slug(repo: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo))
+
+
+def parse_self_release_json(
+    payload: str,
+    current_version: str = __version__,
+) -> SelfUpdateInfo | None:
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    tag = str(data.get("tag_name") or "").strip()
+    if not tag:
+        return None
+    latest = tag[1:] if tag.startswith(("v", "V")) else tag
+    latest_tuple = parse_version_tuple(latest)
+    current_tuple = parse_version_tuple(current_version)
+    if not latest_tuple or latest_tuple <= current_tuple:
+        return None
+    html_url = str(data.get("html_url") or f"https://github.com/{SELF_REPO}/releases/tag/{tag}").strip()
+    notes = str(data.get("body") or "").strip()
+    return SelfUpdateInfo(
+        current=current_version,
+        latest=latest,
+        tag=tag,
+        html_url=html_url,
+        notes=notes,
+    )
+
+
+def check_self_update(
+    *,
+    repo: str | None = None,
+    current_version: str | None = None,
+    timeout: float = 10.0,
+    quiet: bool = False,
+) -> SelfUpdateInfo | None:
+    repo = (repo or os.environ.get("UPDATE_SYSTEM_REPO", SELF_DEFAULT_REPO)).strip() or SELF_DEFAULT_REPO
+    current_version = current_version or __version__
+    if not is_valid_repo_slug(repo):
+        if quiet:
+            return None
+        raise RuntimeError(f"Invalid GitHub repository slug: {repo!r}")
+
+    api_url = os.environ.get("UPDATE_SYSTEM_RELEASES_API") or (
+        f"https://api.github.com/repos/{repo}/releases/latest"
+    )
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"update-system/{current_version}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if quiet:
+            return None
+        raise RuntimeError(f"Could not check latest update-system release: {exc}") from exc
+
+    return parse_self_release_json(payload, current_version=current_version)
+
+
+def summarize_release_notes(notes: str, *, max_lines: int = 8) -> list[str]:
+    lines: list[str] = []
+    for raw in notes.splitlines():
+        line = raw.strip()
+        if not line or line == "---":
+            continue
+        low = line.lower()
+        if low.startswith(("## installation", "## notes for", "## platform support", "## verify")):
+            break
+        if line.startswith("#") or low.startswith(("**release date:**", "**tag:**")):
+            continue
+        if line.startswith(("- ", "* ")):
+            item = line[2:].strip()
+        else:
+            item = line
+        # Strip simple inline markdown bold/backtick noise gently for terminal readability.
+        item = re.sub(r"\*\*([^*]+)\*\*", r"\1", item)
+        lines.append(truncate_text(item, 120))
+        if len(lines) >= max_lines:
+            break
+    return lines
+
+
+def detect_self_install_mode(script_path: Path | None = None) -> tuple[str, Path, Path | None]:
+    raw_path = script_path if script_path is not None else Path(__file__)
+    invoked = Path(os.path.abspath(str(raw_path)))
+    resolved = invoked.resolve()
+
+    if invoked.is_symlink() and (resolved.parent.parent / ".git").exists():
+        return "git_link", invoked, resolved.parent.parent
+    if resolved.parent.name == "bin" and (resolved.parent.parent / ".git").exists():
+        return "git_checkout", resolved, resolved.parent.parent
+    if resolved == Path("/usr/bin/update-system") and shutil.which("dpkg-query"):
+        dpkg_res = run_cmd(["dpkg-query", "-S", "/usr/bin/update-system"], capture=True)
+        if dpkg_res.returncode == 0 and "update-system" in dpkg_res.stdout:
+            return "deb", resolved, None
+    return "standalone", invoked, None
+
+
+def replace_script_shebang(content: str, original_shebang: str | None) -> str:
+    if not original_shebang or not original_shebang.startswith("#!"):
+        return content
+    lines = content.splitlines(keepends=True)
+    if lines and lines[0].startswith("#!"):
+        lines[0] = original_shebang.rstrip("\r\n") + "\n"
+        return "".join(lines)
+    return content
+
+
+def verify_downloaded_script(content: str, expected_version: str) -> str | None:
+    if not content.startswith("#!"):
+        return "Downloaded file is missing a shebang line."
+    try:
+        compile(content, "update-system", "exec")
+    except SyntaxError as exc:
+        return f"Downloaded script failed syntax check: {exc}"
+    ver_match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', content, flags=re.MULTILINE)
+    if not ver_match:
+        return "Downloaded script does not declare __version__."
+    if ver_match.group(1) != expected_version:
+        return (
+            f"Downloaded script version ({ver_match.group(1)}) does not match "
+            f"expected release ({expected_version})."
+        )
+    return None
+
+
+def print_self_update_notice(info: SelfUpdateInfo, *, script_path: Path | None = None) -> None:
+    mode, _, repo_root = detect_self_install_mode(script_path)
+    log_header("Update Available for update-system")
+    log_info(f"update-system {info.latest} is available (you have {info.current}).")
+    highlights = summarize_release_notes(info.notes, max_lines=2)
+    for line in highlights:
+        print(f"  - {line}")
+    if info.html_url:
+        log_info(f"Notes: {info.html_url}")
+    if mode in ("git_link", "git_checkout") and repo_root is not None:
+        log_info(f"To update: git -C {repo_root} pull")
+    elif mode == "deb":
+        log_info(
+            f"To update (.deb): curl -fLO https://github.com/{SELF_REPO}/releases/download/"
+            f"{info.tag}/update-system_{info.latest}_all.deb && sudo apt install "
+            f"./update-system_{info.latest}_all.deb"
+        )
+    else:
+        log_info("To update: update-system --self-update")
+
+
+def run_self_update(
+    runner: Runner,
+    *,
+    dry_run: bool = False,
+    script_path: Path | None = None,
+) -> int:
+    log_header("Checking for update-system Updates")
+    repo = os.environ.get("UPDATE_SYSTEM_REPO", SELF_DEFAULT_REPO).strip() or SELF_DEFAULT_REPO
+    try:
+        with StatusSpinner("Checking latest GitHub release") as sp:
+            info = check_self_update(repo=repo, timeout=15.0, quiet=False)
+            if info is None:
+                sp.finish(f"Already up to date ({__version__})")
+            else:
+                sp.finish(f"{info.current} -> {info.latest} available")
+    except RuntimeError as exc:
+        log_err(str(exc))
+        return 1
+
+    if info is None:
+        return 0
+
+    highlights = summarize_release_notes(info.notes, max_lines=10)
+    if highlights:
+        log_header(f"Release Notes (v{info.latest})")
+        for line in highlights:
+            print(f"  - {line}")
+    if info.html_url:
+        log_info(f"Full release notes: {info.html_url}")
+
+    mode, target_path, repo_root = detect_self_install_mode(script_path)
+    if mode in ("git_link", "git_checkout") and repo_root is not None:
+        log_info(f"update-system is running from a local git checkout ({repo_root}).")
+        log_info(f"Update it with: git -C {repo_root} pull")
+        return 0
+    if mode == "deb":
+        deb_name = f"update-system_{info.latest}_all.deb"
+        log_info("update-system is installed via .deb package (managed by apt/dpkg).")
+        log_info("Update it with:")
+        print(f"  curl -fLO https://github.com/{repo}/releases/download/{info.tag}/{deb_name}")
+        print(f"  sudo apt install ./{deb_name}")
+        return 0
+
+    if dry_run:
+        log_info(f"Dry run: would update {target_path} from {info.current} to {info.latest}.")
+        return 0
+
+    raw_url = os.environ.get("UPDATE_SYSTEM_URL") or (
+        f"https://raw.githubusercontent.com/{repo}/{info.tag}/bin/update-system"
+    )
+    original_shebang: str | None = None
+    if target_path.is_file():
+        try:
+            first_line = target_path.read_text(encoding="utf-8").splitlines()
+            if first_line and first_line[0].startswith("#!"):
+                original_shebang = first_line[0]
+        except OSError:
+            original_shebang = None
+
+    needs_root = not runner.is_root and (
+        not os.access(target_path.parent, os.W_OK)
+        or (target_path.exists() and target_path.stat().st_uid != os.geteuid())
+    )
+    if needs_root:
+        runner.ensure_sudo()
+
+    with tempfile.TemporaryDirectory(prefix="update-system-self-") as tmp:
+        downloaded_path = Path(tmp) / "update-system"
+        log_info(f"Downloading update-system {info.latest}...")
+        ok = download_file(raw_url, downloaded_path)
+        if not ok:
+            log_err("Failed to download the new update-system script.")
+            return 1
+
+        try:
+            content = downloaded_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            log_err(f"Failed to read downloaded script: {exc}")
+            return 1
+
+        err = verify_downloaded_script(content, info.latest)
+        if err:
+            log_err(err)
+            return 1
+
+        final_content = replace_script_shebang(content, original_shebang)
+        staged_local = Path(tmp) / "update-system.staged"
+        staged_local.write_text(final_content, encoding="utf-8")
+        staged_local.chmod(0o755)
+
+        if needs_root:
+            staged_target = target_path.with_name(f".{target_path.name}.new.{os.getpid()}")
+            if runner.as_root(["install", "-m", "0755", str(staged_local), str(staged_target)]).returncode != 0:
+                log_err(f"Failed to stage update at {staged_target}.")
+                return 1
+            if runner.as_root(["mv", "-f", str(staged_target), str(target_path)]).returncode != 0:
+                runner.as_root(["rm", "-f", str(staged_target)])
+                log_err(f"Failed to replace {target_path}.")
+                return 1
+        else:
+            staged_target = target_path.with_name(f".{target_path.name}.new.{os.getpid()}")
+            try:
+                shutil.copy2(staged_local, staged_target)
+                staged_target.chmod(0o755)
+                os.replace(staged_target, target_path)
+            except OSError as exc:
+                try:
+                    staged_target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                log_err(f"Failed to replace {target_path}: {exc}")
+                return 1
+
+    log_ok(f"Updated update-system from {info.current} to {info.latest} ({target_path}).")
+    return 0
+
+
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="update-system",
@@ -1749,6 +2033,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help="Only check/update macOS system updates via softwareupdate (macOS)",
     )
     scope.add_argument("--antigravity-only", action="store_true", help="Only check/update Antigravity")
+    scope.add_argument(
+        "--self-update",
+        action="store_true",
+        help="Check for and install a newer release of update-system itself",
+    )
     args = parser.parse_args(argv)
     if args.antigravity_only and args.no_antigravity:
         parser.error("Cannot combine --antigravity-only and --no-antigravity.")
@@ -1761,6 +2050,24 @@ def main(argv: Sequence[str]) -> int:
     args = parse_args(argv)
     start_time = time.monotonic()
     runner = Runner()
+    if args.self_update:
+        return run_self_update(runner, dry_run=args.dry_run)
+
+    self_update_result: list[SelfUpdateInfo | None] = [None]
+    self_update_thread: threading.Thread | None = None
+    if os.environ.get("UPDATE_SYSTEM_NO_UPDATE_CHECK") != "1":
+        def _bg_self_check() -> None:
+            self_update_result[0] = check_self_update(timeout=3.0, quiet=True)
+
+        self_update_thread = threading.Thread(target=_bg_self_check, daemon=True)
+        self_update_thread.start()
+
+    def _emit_self_update_notice() -> None:
+        if self_update_thread is not None:
+            self_update_thread.join(timeout=0.5)
+        if self_update_result[0] is not None:
+            print_self_update_notice(self_update_result[0])
+
     failed_steps: list[str] = []
     os_name = get_os_name()
     is_macos = os_name == "Darwin"
@@ -1995,6 +2302,7 @@ def main(argv: Sequence[str]) -> int:
             reboot_required=reboot_req,
             os_name=os_name,
         )
+        _emit_self_update_notice()
         return 1 if failed_steps else 0
 
     app_restart_needed = False
@@ -2070,6 +2378,7 @@ def main(argv: Sequence[str]) -> int:
         app_restart_needed=app_restart_needed,
         os_name=os_name,
     )
+    _emit_self_update_notice()
     return 1 if failed_steps else 0
 
 
