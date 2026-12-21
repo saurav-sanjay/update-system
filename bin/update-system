@@ -1,0 +1,1122 @@
+#!/usr/bin/env python3
+"""
+update-system - Interactive Ubuntu updater for APT system packages and Snap apps.
+
+Lists available updates so you can pick individual APT packages and Snap apps
+via an interactive terminal checklist, confirms cleanup actions (autoremove,
+APT cache clean, old disabled Snap revisions), and reports reboot status.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+from typing import Callable, Sequence, TypeVar
+import urllib.error
+import urllib.request
+
+T = TypeVar("T")
+
+__version__ = "1.0.0"
+
+APT_ARCHIVES_DIR = Path("/var/cache/apt/archives")
+REBOOT_REQUIRED_FILE = Path("/var/run/reboot-required")
+REBOOT_PKGS_FILE = Path("/var/run/reboot-required.pkgs")
+APT_LOCK_TIMEOUT = "60"
+
+ANTIGRAVITY_DIR = Path(os.environ.get("ANTIGRAVITY_DIR", "/opt/antigravity"))
+ANTIGRAVITY_ASAR = ANTIGRAVITY_DIR / "resources" / "app.asar"
+ANTIGRAVITY_EXEC_NAMES = ("antigravity", "antigravity-app")
+ANTIGRAVITY_DOWNLOAD_PAGE = "https://antigravity.google/download"
+
+
+class Ansi:
+    """ANSI color escapes, disabled automatically when stdout is not a TTY or NO_COLOR is set."""
+
+    def __init__(self) -> None:
+        enabled = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+        self.bold = "\033[1m" if enabled else ""
+        self.dim = "\033[2m" if enabled else ""
+        self.red = "\033[0;31m" if enabled else ""
+        self.green = "\033[0;32m" if enabled else ""
+        self.yellow = "\033[0;33m" if enabled else ""
+        self.blue = "\033[0;34m" if enabled else ""
+        self.cyan = "\033[0;36m" if enabled else ""
+        self.reverse = "\033[7m" if enabled else ""
+        self.reset = "\033[0m" if enabled else ""
+
+
+C = Ansi()
+
+
+@dataclass(frozen=True)
+class UpdateItem:
+    source: str  # "APT", "SNAP", or "APP"
+    name: str
+    current: str
+    target: str
+    detail: str = ""
+    auto_installed: bool = False
+    download_url: str = ""
+
+
+@dataclass(frozen=True)
+class CleanupItem:
+    kind: str  # "apt_autoremove", "apt_clean", "snap_remove"
+    label: str
+    target: str = ""
+    revision: str = ""
+
+
+def log_header(msg: str) -> None:
+    print(f"\n{C.bold}{C.blue}==> {msg}{C.reset}")
+
+
+def log_info(msg: str) -> None:
+    print(f"{C.cyan}[INFO]{C.reset} {msg}")
+
+
+def log_ok(msg: str) -> None:
+    print(f"{C.green}[OK]{C.reset} {msg}")
+
+
+def log_warn(msg: str) -> None:
+    print(f"{C.yellow}[WARN]{C.reset} {msg}", file=sys.stderr)
+
+
+def log_err(msg: str) -> None:
+    print(f"{C.red}[ERROR]{C.reset} {msg}", file=sys.stderr)
+
+
+def format_bytes(num_bytes: int) -> str:
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{num_bytes} B"
+
+
+def truncate_text(text: str, max_len: int) -> str:
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    return text[: max_len - 3] + "..."
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    *,
+    capture: bool = False,
+    c_locale: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    if c_locale:
+        env["LC_ALL"] = "C"
+    return subprocess.run(
+        list(cmd),
+        env=env,
+        capture_output=capture,
+        text=True,
+        check=False,
+    )
+
+
+class Runner:
+    """Runs privileged commands via sudo when not already root."""
+
+    def __init__(self) -> None:
+        self.is_root = os.geteuid() == 0
+        self.sudo_authed = self.is_root
+
+    def ensure_sudo(self) -> None:
+        if self.sudo_authed:
+            return
+        if not shutil.which("sudo"):
+            raise RuntimeError("Root privileges are required and 'sudo' was not found.")
+        log_info("Authenticating with sudo...")
+        res = run_cmd(["sudo", "-v"])
+        if res.returncode != 0:
+            raise RuntimeError("sudo authentication failed.")
+        self.sudo_authed = True
+
+    def as_root(self, cmd: Sequence[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+        if not self.is_root:
+            self.ensure_sudo()
+            cmd = ["sudo", *cmd]
+        return run_cmd(cmd, capture=capture)
+
+
+def read_key(fd: int) -> str:
+    """Read a single keypress or escape sequence from raw tty fd."""
+    b = os.read(fd, 1)
+    if not b:
+        return "CANCEL"
+    if b == b"\x03":
+        raise KeyboardInterrupt
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b" ":
+        return "SPACE"
+    if b in (b"a", b"A"):
+        return "TOGGLE_ALL"
+    if b in (b"n", b"N"):
+        return "SELECT_NONE"
+    if b in (b"q", b"Q"):
+        return "CANCEL"
+    if b in (b"j", b"J"):
+        return "DOWN"
+    if b in (b"k", b"K"):
+        return "UP"
+    if b == b"\x1b":
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if not ready:
+            return "CANCEL"
+        b2 = os.read(fd, 1)
+        if b2 == b"[":
+            seq = bytearray()
+            for _ in range(8):
+                ready, _, _ = select.select([fd], [], [], 0.05)
+                if not ready:
+                    break
+                ch = os.read(fd, 1)
+                if not ch:
+                    break
+                seq.extend(ch)
+                if 64 <= ch[0] <= 126:
+                    break
+            code = seq.decode("ascii", errors="ignore")
+            return {
+                "A": "UP",
+                "B": "DOWN",
+                "5~": "PGUP",
+                "6~": "PGDN",
+                "H": "HOME",
+                "1~": "HOME",
+                "F": "END",
+                "4~": "END",
+            }.get(code, "OTHER")
+        if b2 == b"O":
+            ready, _, _ = select.select([fd], [], [], 0.05)
+            if ready:
+                b3 = os.read(fd, 1)
+                return {"A": "UP", "B": "DOWN", "H": "HOME", "F": "END"}.get(
+                    b3.decode("ascii", errors="ignore"), "OTHER"
+                )
+        return "OTHER"
+    return "OTHER"
+
+
+def run_checklist(
+    title: str,
+    items: Sequence[T],
+    format_item: Callable[[T], str],
+    *,
+    cancel_label: str = "quit",
+    default_selected: bool = False,
+) -> list[T] | None:
+    """
+    Display an interactive inline checklist on /dev/tty.
+
+    Returns the selected items on Enter, or None if the user cancels (q / Esc).
+    """
+    if not items:
+        return []
+
+    try:
+        tty_file = open("/dev/tty", "r+b", buffering=0)
+    except OSError as exc:
+        raise RuntimeError(
+            "Interactive mode requires a terminal (/dev/tty). Use -y/--all or -n/--dry-run."
+        ) from exc
+
+    fd = tty_file.fileno()
+    if not os.isatty(fd):
+        tty_file.close()
+        raise RuntimeError(
+            "Interactive mode requires a TTY. Use -y/--all or -n/--dry-run."
+        )
+
+    old_attrs = termios.tcgetattr(fd)
+    cursor = 0
+    scroll = 0
+    selected = [default_selected] * len(items)
+    prev_lines = 0
+    cancelled = False
+
+    def write_tty(text: str) -> None:
+        tty_file.write(text.encode("utf-8", errors="replace"))
+
+    def render() -> int:
+        nonlocal scroll
+        cols, rows = shutil.get_terminal_size((80, 24))
+        max_visible = max(1, min(len(items), rows - 5))
+
+        if cursor < scroll:
+            scroll = cursor
+        elif cursor >= scroll + max_visible:
+            scroll = cursor - max_visible + 1
+
+        lines: list[str] = []
+        header_plain = truncate_text(f"==> {title} ({len(items)} available)", cols - 1)
+        hint_plain = truncate_text(
+            f"Up/Down move | Space toggle | a toggle all | n none | Enter confirm | q {cancel_label}",
+            cols - 1,
+        )
+        lines.append(f"\033[1;34m{header_plain}\033[0m")
+        lines.append(f"\033[2m{hint_plain}\033[0m")
+
+        end_idx = min(len(items), scroll + max_visible)
+        for idx in range(scroll, end_idx):
+            is_cur = idx == cursor
+            is_sel = selected[idx]
+            prefix = ">" if is_cur else " "
+            box = "[x]" if is_sel else "[ ]"
+            body = truncate_text(format_item(items[idx]), max(10, cols - 9))
+            line = f" {prefix} {box} {body}"
+            if is_cur:
+                lines.append(f"\033[1;36m{line}\033[0m")
+            elif is_sel:
+                lines.append(f"\033[32m{line}\033[0m")
+            else:
+                lines.append(line)
+
+        sel_count = sum(1 for s in selected if s)
+        range_info = (
+            f"Showing {scroll + 1}-{end_idx} of {len(items)}"
+            if len(items) > max_visible
+            else f"{len(items)} item(s)"
+        )
+        footer_plain = truncate_text(f"Selected: {sel_count}/{len(items)} ({range_info})", cols - 1)
+        lines.append(f"\033[1m{footer_plain}\033[0m")
+
+        out: list[str] = []
+        if prev_lines > 0:
+            out.append(f"\033[{prev_lines}A\r")
+        for line in lines:
+            out.append(f"\033[2K{line}\n")
+        out.append("\033[J")
+        write_tty("".join(out))
+        return len(lines)
+
+    try:
+        tty.setcbreak(fd)
+        write_tty("\033[?25l")
+        prev_lines = render()
+
+        while True:
+            key = read_key(fd)
+            if key == "UP":
+                cursor = (cursor - 1) % len(items)
+            elif key == "DOWN":
+                cursor = (cursor + 1) % len(items)
+            elif key == "PGUP":
+                _, rows = shutil.get_terminal_size((80, 24))
+                step = max(1, rows - 6)
+                cursor = max(0, cursor - step)
+            elif key == "PGDN":
+                _, rows = shutil.get_terminal_size((80, 24))
+                step = max(1, rows - 6)
+                cursor = min(len(items) - 1, cursor + step)
+            elif key == "HOME":
+                cursor = 0
+            elif key == "END":
+                cursor = len(items) - 1
+            elif key == "SPACE":
+                selected[cursor] = not selected[cursor]
+            elif key == "TOGGLE_ALL":
+                target_state = not all(selected)
+                selected = [target_state] * len(items)
+            elif key == "SELECT_NONE":
+                selected = [False] * len(items)
+            elif key == "ENTER":
+                break
+            elif key == "CANCEL":
+                cancelled = True
+                break
+            else:
+                continue
+            prev_lines = render()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        if prev_lines > 0:
+            write_tty(f"\033[{prev_lines}A\r\033[J")
+        write_tty("\033[?25h")
+        tty_file.close()
+
+    if cancelled:
+        return None
+    return [item for item, is_sel in zip(items, selected) if is_sel]
+
+
+def apt_refresh_index(runner: Runner, failed_steps: list[str]) -> bool:
+    log_header("Checking APT Updates")
+    log_info("Refreshing APT package lists...")
+    res = runner.as_root(["apt-get", "-o", f"DPkg::Lock::Timeout={APT_LOCK_TIMEOUT}", "update"])
+    if res.returncode != 0:
+        log_err("apt-get update failed; skipping APT checks.")
+        failed_steps.append("apt-get update")
+        return False
+    return True
+
+
+def get_apt_updates(failed_steps: list[str]) -> tuple[list[UpdateItem], list[str]]:
+    res = run_cmd(["apt-get", "-s", "dist-upgrade"], capture=True, c_locale=True)
+    if res.returncode != 0:
+        log_err("Failed to inspect available APT upgrades.")
+        if res.stderr.strip():
+            print(res.stderr.strip(), file=sys.stderr)
+        failed_steps.append("apt-get -s dist-upgrade")
+        return [], []
+
+    auto_res = run_cmd(["apt-mark", "showauto"], capture=True, c_locale=True)
+    auto_pkgs = set(auto_res.stdout.split()) if auto_res.returncode == 0 else set()
+
+    inst_re = re.compile(r"^Inst\s+(\S+)\s+\[([^\]]+)\]\s+\(([^\s)]+)")
+    items: list[UpdateItem] = []
+    for line in res.stdout.splitlines():
+        match = inst_re.match(line)
+        if not match:
+            continue
+        pkg, cur_ver, new_ver = match.groups()
+        base_pkg = pkg.split(":", 1)[0]
+        is_auto = pkg in auto_pkgs or base_pkg in auto_pkgs
+        items.append(
+            UpdateItem(
+                source="APT",
+                name=pkg,
+                current=cur_ver,
+                target=new_ver,
+                auto_installed=is_auto,
+            )
+        )
+
+    kept_back: list[str] = []
+    lines = res.stdout.splitlines()
+    for idx, line in enumerate(lines):
+        if line.startswith("The following packages have been kept back:"):
+            j = idx + 1
+            while j < len(lines) and lines[j].startswith("  "):
+                kept_back.extend(lines[j].split())
+                j += 1
+            break
+
+    items.sort(key=lambda it: it.name.lower())
+    return items, kept_back
+
+
+def get_snap_current_map(failed_steps: list[str]) -> tuple[bool, dict[str, tuple[str, str]]]:
+    """Return (snapd_ok, {snap_name: (version, rev)})."""
+    res = run_cmd(["snap", "list"], capture=True, c_locale=True)
+    if res.returncode != 0:
+        combined = f"{res.stdout}\n{res.stderr}"
+        if "No snaps are installed" in combined:
+            return True, {}
+        log_warn("snapd is unavailable or not running; skipping Snap.")
+        if combined.strip():
+            print(combined.strip(), file=sys.stderr)
+        failed_steps.append("snapd unavailable")
+        return False, {}
+
+    current: dict[str, tuple[str, str]] = {}
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 3:
+            current[parts[0]] = (parts[1], parts[2])
+    return True, current
+
+
+def get_snap_updates(
+    current_map: dict[str, tuple[str, str]],
+    failed_steps: list[str],
+) -> list[UpdateItem]:
+    if not current_map:
+        return []
+
+    res = run_cmd(["snap", "refresh", "--list"], capture=True, c_locale=True)
+    if res.returncode != 0:
+        combined = f"{res.stdout}\n{res.stderr}"
+        if "All snaps up to date" in combined:
+            return []
+        log_err("Failed to check available Snap updates.")
+        if combined.strip():
+            print(combined.strip(), file=sys.stderr)
+        failed_steps.append("snap refresh --list")
+        return []
+
+    items: list[UpdateItem] = []
+    for line in res.stdout.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        name, new_ver, new_rev, size = parts[0], parts[1], parts[2], parts[3]
+        cur_ver, cur_rev = current_map.get(name, ("?", "?"))
+        items.append(
+            UpdateItem(
+                source="SNAP",
+                name=name,
+                current=f"{cur_ver} (r{cur_rev})",
+                target=f"{new_ver} (r{new_rev})",
+                detail=size if size != "-" else "",
+            )
+        )
+
+    items.sort(key=lambda it: it.name.lower())
+    return items
+
+
+def format_update_item(item: UpdateItem) -> str:
+    tag = f"[{item.source}]".ljust(6)
+    size_note = f" [{item.detail}]" if item.detail else ""
+    return f"{tag} {item.name:<28} {item.current} -> {item.target}{size_note}"
+
+
+def parse_version_tuple(version: str) -> tuple[int, ...]:
+    parts = re.findall(r"\d+", version.split("-", 1)[0])
+    return tuple(int(p) for p in parts)
+
+
+def get_antigravity_installed_version(asar_path: Path = ANTIGRAVITY_ASAR) -> str | None:
+    if not asar_path.is_file():
+        return None
+    try:
+        with asar_path.open("rb") as f:
+            hdr = f.read(16)
+            if len(hdr) < 16:
+                return None
+            header_pickle_size = struct.unpack("<I", hdr[4:8])[0]
+            json_size = struct.unpack("<I", hdr[12:16])[0]
+            tree = json.loads(f.read(json_size))
+            pkg_meta = tree.get("files", {}).get("package.json")
+            if not isinstance(pkg_meta, dict):
+                return None
+            data_base = 8 + header_pickle_size
+            f.seek(data_base + int(pkg_meta["offset"]))
+            pkg_json = json.loads(f.read(int(pkg_meta["size"])))
+            version = pkg_json.get("version")
+            return str(version) if version else None
+    except (OSError, ValueError, KeyError, struct.error):
+        return None
+
+
+def get_antigravity_linux_arch() -> str | None:
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "linux-x64"
+    if machine in ("aarch64", "arm64"):
+        return "linux-arm"
+    return None
+
+
+def parse_antigravity_download_html(html: str, arch: str) -> tuple[str, str] | None:
+    pattern = re.compile(
+        rf"https://storage\.googleapis\.com/antigravity-public/antigravity-hub/"
+        rf"(\d+(?:\.\d+)+)-[^/\"'<>]+/{re.escape(arch)}/Antigravity\.tar\.gz"
+    )
+    match = pattern.search(html)
+    if not match:
+        return None
+    return match.group(1), match.group(0)
+
+
+def get_antigravity_update(failed_steps: list[str]) -> UpdateItem | None:
+    installed = get_antigravity_installed_version()
+    if not installed:
+        return None
+
+    arch = get_antigravity_linux_arch()
+    if not arch:
+        log_warn(f"Unsupported architecture for Antigravity tarball: {platform.machine()}")
+        return None
+
+    try:
+        req = urllib.request.Request(
+            ANTIGRAVITY_DOWNLOAD_PAGE,
+            headers={"User-Agent": f"update-system/{__version__}"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        log_warn(f"Could not check Antigravity updates online: {exc}")
+        failed_steps.append("antigravity update check")
+        return None
+
+    parsed = parse_antigravity_download_html(html, arch)
+    if not parsed:
+        log_warn("Could not find Antigravity download URL on download page.")
+        failed_steps.append("antigravity update check")
+        return None
+
+    latest_ver, download_url = parsed
+    if parse_version_tuple(latest_ver) <= parse_version_tuple(installed):
+        return None
+
+    return UpdateItem(
+        source="APP",
+        name="antigravity",
+        current=installed,
+        target=latest_ver,
+        detail="tarball",
+        download_url=download_url,
+    )
+
+
+def download_file(url: str, dest: Path) -> bool:
+    if shutil.which("curl"):
+        res = run_cmd(["curl", "-fL", "--progress-bar", "-o", str(dest), url])
+        return res.returncode == 0
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"update-system/{__version__}"})
+        with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if total > 0 and sys.stdout.isatty():
+                    pct = downloaded * 100 // total
+                    print(f"\rDownloading: {format_bytes(downloaded)} / {format_bytes(total)} ({pct}%)", end="", flush=True)
+            if total > 0 and sys.stdout.isatty():
+                print()
+        return True
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        log_err(f"Download failed: {exc}")
+        return False
+
+
+def _has_antigravity_bin(directory: Path) -> bool:
+    return any((directory / name).is_file() for name in ANTIGRAVITY_EXEC_NAMES)
+
+
+def find_antigravity_root(staging_dir: Path) -> Path | None:
+    if _has_antigravity_bin(staging_dir):
+        return staging_dir
+    candidates = [p for p in staging_dir.iterdir() if p.is_dir() and _has_antigravity_bin(p)]
+    if len(candidates) == 1:
+        return candidates[0]
+    deep_candidates = [
+        p.parent
+        for name in ANTIGRAVITY_EXEC_NAMES
+        for p in staging_dir.rglob(name)
+        if p.is_file() and (p.parent / "resources" / "app.asar").is_file()
+    ]
+    unique_deep = list(dict.fromkeys(deep_candidates))
+    if len(unique_deep) == 1:
+        return unique_deep[0]
+    return None
+
+
+def is_antigravity_running() -> bool:
+    pattern = f"^{re.escape(str(ANTIGRAVITY_DIR))}/({'|'.join(ANTIGRAVITY_EXEC_NAMES)})([[:space:]]|$)"
+    res = run_cmd(["pgrep", "-f", pattern], capture=True)
+    return res.returncode == 0
+
+
+def install_antigravity_update(
+    item: UpdateItem,
+    runner: Runner,
+    failed_steps: list[str],
+    *,
+    install_dir: Path = ANTIGRAVITY_DIR,
+) -> bool:
+    """Install updated Antigravity tarball to /opt/antigravity. Returns True if app restart is needed."""
+    log_header(f"Updating Antigravity ({item.current} -> {item.target})")
+
+    if not item.download_url:
+        log_err("Missing Antigravity download URL.")
+        failed_steps.append("antigravity update")
+        return False
+
+    runner.ensure_sudo()
+    orig_stat = install_dir.stat()
+    new_dir = install_dir.with_name(f"{install_dir.name}.new")
+    bak_dir = install_dir.with_name(f"{install_dir.name}.bak")
+
+    with tempfile.TemporaryDirectory(prefix="antigravity-update-") as tmp:
+        tmp_path = Path(tmp)
+        tarball = tmp_path / "Antigravity.tar.gz"
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+
+        log_info(f"Downloading Antigravity {item.target}...")
+        if not download_file(item.download_url, tarball):
+            log_err("Failed to download Antigravity tarball.")
+            failed_steps.append("antigravity download")
+            return False
+
+        log_info("Extracting archive...")
+        tar_res = run_cmd(["tar", "-xzf", str(tarball), "-C", str(extract_dir)])
+        if tar_res.returncode != 0:
+            log_err("Failed to extract Antigravity archive.")
+            failed_steps.append("antigravity extract")
+            return False
+
+        app_root = find_antigravity_root(extract_dir)
+        if not app_root:
+            log_err(
+                "Extracted archive does not contain an Antigravity executable "
+                f"({', '.join(ANTIGRAVITY_EXEC_NAMES)})."
+            )
+            failed_steps.append("antigravity extract")
+            return False
+
+        log_info(f"Installing to {install_dir}...")
+        runner.as_root(["rm", "-rf", str(new_dir), str(bak_dir)])
+        if runner.as_root(["mv", str(app_root), str(new_dir)]).returncode != 0:
+            log_err(f"Failed to stage {new_dir}.")
+            failed_steps.append("antigravity install")
+            return False
+
+        runner.as_root(["chown", "-R", f"{orig_stat.st_uid}:{orig_stat.st_gid}", str(new_dir)])
+        # Newer builds ship 'antigravity-app'; keep 'antigravity' symlink for .desktop and CLI symlinks.
+        if (new_dir / "antigravity-app").is_file() and not (new_dir / "antigravity").exists():
+            runner.as_root(["ln", "-s", "antigravity-app", str(new_dir / "antigravity")])
+            runner.as_root(["chown", "-h", f"{orig_stat.st_uid}:{orig_stat.st_gid}", str(new_dir / "antigravity")])
+        sandbox = new_dir / "chrome-sandbox"
+        if sandbox.is_file():
+            runner.as_root(["chown", "root:root", str(sandbox)])
+            runner.as_root(["chmod", "4755", str(sandbox)])
+
+        if runner.as_root(["mv", str(install_dir), str(bak_dir)]).returncode != 0:
+            log_err(f"Failed to move {install_dir} aside.")
+            runner.as_root(["rm", "-rf", str(new_dir)])
+            failed_steps.append("antigravity install")
+            return False
+
+        if runner.as_root(["mv", str(new_dir), str(install_dir)]).returncode != 0:
+            log_err(f"Failed to move {new_dir} into place; rolling back.")
+            runner.as_root(["mv", str(bak_dir), str(install_dir)])
+            runner.as_root(["rm", "-rf", str(new_dir)])
+            failed_steps.append("antigravity install")
+            return False
+
+        runner.as_root(["rm", "-rf", str(bak_dir)])
+
+    log_ok(f"Antigravity updated to {item.target}.")
+    if is_antigravity_running():
+        log_warn(f"Antigravity is currently running; close and reopen it to launch {item.target}.")
+        return True
+    return False
+
+
+def install_selected_updates(
+    selected: Sequence[UpdateItem],
+    runner: Runner,
+    failed_steps: list[str],
+) -> bool:
+    apt_items = [it for it in selected if it.source == "APT"]
+    snap_items = [it for it in selected if it.source == "SNAP"]
+    app_items = [it for it in selected if it.source == "APP"]
+    app_restart_needed = False
+
+    if apt_items:
+        log_header(f"Updating {len(apt_items)} Selected APT Package(s)")
+        pkgs = [it.name for it in apt_items]
+        res = runner.as_root(
+            ["apt-get", "-o", f"DPkg::Lock::Timeout={APT_LOCK_TIMEOUT}", "-y", "install", *pkgs]
+        )
+        if res.returncode != 0:
+            log_err("APT package installation failed.")
+            failed_steps.append("apt-get install")
+        else:
+            # Preserve auto-installed flags so apt autoremove continues working later.
+            auto_to_restore = [it.name for it in apt_items if it.auto_installed]
+            if auto_to_restore:
+                runner.as_root(["apt-mark", "auto", *auto_to_restore], capture=True)
+            log_ok("Selected APT packages updated.")
+
+    if snap_items:
+        log_header(f"Updating {len(snap_items)} Selected Snap App(s)")
+        snaps = [it.name for it in snap_items]
+        res = runner.as_root(["snap", "refresh", *snaps])
+        if res.returncode != 0:
+            log_err("Snap refresh failed.")
+            log_warn("If a Snap app (such as Firefox or VS Code) is currently open, close it and retry.")
+            failed_steps.append("snap refresh")
+        else:
+            log_ok("Selected Snap apps updated.")
+
+    for app_item in app_items:
+        if app_item.name == "antigravity":
+            if install_antigravity_update(app_item, runner, failed_steps):
+                app_restart_needed = True
+
+    return app_restart_needed
+
+
+def get_cleanup_items(
+    *,
+    check_apt: bool,
+    check_snap: bool,
+    failed_steps: list[str],
+) -> list[CleanupItem]:
+    items: list[CleanupItem] = []
+
+    if check_apt:
+        auto_res = run_cmd(["apt-get", "-s", "autoremove", "--purge"], capture=True, c_locale=True)
+        if auto_res.returncode == 0:
+            remv_re = re.compile(r"^(?:Remv|Purg)\s+(\S+)")
+            pkgs: list[str] = []
+            seen: set[str] = set()
+            for line in auto_res.stdout.splitlines():
+                m = remv_re.match(line)
+                if m and m.group(1) not in seen:
+                    seen.add(m.group(1))
+                    pkgs.append(m.group(1))
+            if pkgs:
+                preview = ", ".join(pkgs[:3])
+                if len(pkgs) > 3:
+                    preview += f", +{len(pkgs) - 3} more"
+                items.append(
+                    CleanupItem(
+                        kind="apt_autoremove",
+                        label=f"[APT]  Autoremove {len(pkgs)} unused package(s) ({preview})",
+                    )
+                )
+
+        if APT_ARCHIVES_DIR.is_dir():
+            try:
+                deb_bytes = sum(p.stat().st_size for p in APT_ARCHIVES_DIR.glob("*.deb") if p.is_file())
+            except OSError:
+                deb_bytes = 0
+            if deb_bytes > 0:
+                items.append(
+                    CleanupItem(
+                        kind="apt_clean",
+                        label=f"[APT]  Clean APT .deb cache ({format_bytes(deb_bytes)} in {APT_ARCHIVES_DIR})",
+                    )
+                )
+
+    if check_snap:
+        snap_ok, current_map = get_snap_current_map(failed_steps)
+        if snap_ok and current_map:
+            all_res = run_cmd(["snap", "list", "--all"], capture=True, c_locale=True)
+            if all_res.returncode == 0:
+                for line in all_res.stdout.splitlines()[1:]:
+                    parts = line.split()
+                    if len(parts) < 6:
+                        continue
+                    name, version, rev, notes = parts[0], parts[1], parts[2], parts[5]
+                    if "disabled" not in notes.split(","):
+                        continue
+                    # Never remove a snap's current revision if the user disabled the snap itself.
+                    if current_map.get(name, ("", ""))[1] == rev:
+                        continue
+                    items.append(
+                        CleanupItem(
+                            kind="snap_remove",
+                            label=f"[SNAP] Remove old disabled revision: {name} (rev {rev}, {version})",
+                            target=name,
+                            revision=rev,
+                        )
+                    )
+
+    return items
+
+
+def run_selected_cleanup(
+    selected: Sequence[CleanupItem],
+    runner: Runner,
+    failed_steps: list[str],
+) -> None:
+    if not selected:
+        log_info("No cleanup tasks selected.")
+        return
+
+    log_header("Running Selected Cleanup")
+    for item in selected:
+        if item.kind == "apt_autoremove":
+            log_info("Removing unused APT packages and old kernels...")
+            res = runner.as_root(
+                ["apt-get", "-o", f"DPkg::Lock::Timeout={APT_LOCK_TIMEOUT}", "-y", "autoremove", "--purge"]
+            )
+            if res.returncode != 0:
+                log_err("apt-get autoremove failed.")
+                failed_steps.append("apt-get autoremove")
+        elif item.kind == "apt_clean":
+            log_info("Cleaning cached APT .deb archives...")
+            res = runner.as_root(["apt-get", "clean"])
+            if res.returncode != 0:
+                log_err("apt-get clean failed.")
+                failed_steps.append("apt-get clean")
+        elif item.kind == "snap_remove":
+            log_info(f"Removing {item.target} (rev {item.revision})...")
+            res = runner.as_root(["snap", "remove", item.target, f"--revision={item.revision}"])
+            if res.returncode != 0:
+                log_warn(f"Failed to remove {item.target} (rev {item.revision}).")
+                failed_steps.append(f"snap remove {item.target} rev {item.revision}")
+
+
+def check_reboot_required() -> bool:
+    log_header("Reboot Status")
+    if REBOOT_REQUIRED_FILE.is_file():
+        log_warn("System restart is REQUIRED to complete updates.")
+        if REBOOT_PKGS_FILE.is_file() and REBOOT_PKGS_FILE.stat().st_size > 0:
+            try:
+                pkgs = sorted({line.strip() for line in REBOOT_PKGS_FILE.read_text().splitlines() if line.strip()})
+            except OSError:
+                pkgs = []
+            if pkgs:
+                log_info("Packages requesting a reboot:")
+                for pkg in pkgs:
+                    print(f"  - {pkg}")
+        return True
+    log_ok("No reboot required.")
+    return False
+
+
+def print_summary(
+    *,
+    elapsed_sec: float,
+    dry_run: bool,
+    failed_steps: Sequence[str],
+    reboot_required: bool,
+    app_restart_needed: bool = False,
+) -> None:
+    log_header("Summary")
+    mins, secs = divmod(int(elapsed_sec), 60)
+    print(f"Elapsed time: {mins}m {secs}s")
+
+    if not failed_steps:
+        if dry_run:
+            log_ok("Dry run completed (no packages were upgraded or removed).")
+        else:
+            log_ok("All tasks finished cleanly.")
+    else:
+        log_err("Some steps encountered errors:")
+        for step in failed_steps:
+            print(f"  - {step}", file=sys.stderr)
+
+    if app_restart_needed:
+        print(
+            f"{C.bold}{C.yellow}Action needed:{C.reset} Restart Antigravity to launch the updated version."
+        )
+
+    if reboot_required:
+        print(f"{C.bold}{C.yellow}Action needed:{C.reset} Reboot your system when ready ({C.bold}sudo reboot{C.reset}).")
+
+
+def parse_args(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="update-system",
+        description=(
+            "Interactively select which APT packages, Snap applications, and desktop apps "
+            "(Antigravity) to update, choose cleanup tasks, and check reboot status."
+        ),
+    )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "-y",
+        "--yes",
+        "--all",
+        dest="auto_all",
+        action="store_true",
+        help="Non-interactive mode: update all available packages and run all cleanup tasks",
+    )
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Refresh APT index and list available updates and cleanup tasks without applying changes",
+    )
+    parser.add_argument(
+        "--no-clean",
+        action="store_true",
+        help="Skip cleanup checks (autoremove, APT cache clean, old Snap revisions)",
+    )
+    parser.add_argument(
+        "--no-antigravity",
+        action="store_true",
+        help="Skip checking or updating Antigravity even if installed",
+    )
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--apt-only", action="store_true", help="Only check/update/clean APT packages")
+    scope.add_argument("--snap-only", action="store_true", help="Only check/update/clean Snap applications")
+    scope.add_argument("--antigravity-only", action="store_true", help="Only check/update Antigravity")
+    args = parser.parse_args(argv)
+    if args.antigravity_only and args.no_antigravity:
+        parser.error("Cannot combine --antigravity-only and --no-antigravity.")
+    return args
+
+
+def main(argv: Sequence[str]) -> int:
+    args = parse_args(argv)
+    start_time = time.monotonic()
+    runner = Runner()
+    failed_steps: list[str] = []
+
+    run_apt = not (args.snap_only or args.antigravity_only)
+    run_snap = not (args.apt_only or args.antigravity_only)
+    run_antigravity = not (args.apt_only or args.snap_only or args.no_antigravity)
+
+    has_apt = bool(shutil.which("apt-get")) if run_apt else False
+    has_snap = bool(shutil.which("snap")) if run_snap else False
+    has_antigravity = ANTIGRAVITY_ASAR.is_file() if run_antigravity else False
+
+    if run_apt and not has_apt:
+        log_warn("apt-get not found; skipping APT.")
+    if run_snap and not has_snap:
+        log_warn("snap not found; skipping Snap.")
+    if args.antigravity_only and not has_antigravity:
+        log_warn(f"Antigravity not found at {ANTIGRAVITY_DIR}; skipping.")
+
+    if not (has_apt or has_snap or has_antigravity):
+        log_err("No supported package managers or apps found to check.")
+        return 1
+
+    apt_ready = False
+    updates: list[UpdateItem] = []
+    kept_back: list[str] = []
+
+    if has_apt:
+        apt_ready = apt_refresh_index(runner, failed_steps)
+        if apt_ready:
+            apt_updates, kept_back = get_apt_updates(failed_steps)
+            updates.extend(apt_updates)
+
+    snap_ready = False
+    if has_snap:
+        log_header("Checking Snap Updates")
+        log_info("Querying Snap Store for available updates...")
+        snap_ready, current_snaps = get_snap_current_map(failed_steps)
+        if snap_ready:
+            updates.extend(get_snap_updates(current_snaps, failed_steps))
+
+    if has_antigravity:
+        log_header("Checking Antigravity Updates")
+        log_info("Checking antigravity.google/download for latest release...")
+        agy_update = get_antigravity_update(failed_steps)
+        if agy_update:
+            updates.append(agy_update)
+
+    if kept_back:
+        log_info(f"APT packages kept back (e.g. phased/held): {', '.join(kept_back)}")
+
+    if args.dry_run:
+        log_header("Available Updates (Dry Run)")
+        if not updates:
+            log_ok("All checked applications and packages are up to date.")
+        else:
+            for item in updates:
+                print(f"  {format_update_item(item)}")
+
+        if not args.no_clean and (has_apt or has_snap):
+            cleanup_items = get_cleanup_items(
+                check_apt=has_apt and apt_ready,
+                check_snap=has_snap and snap_ready,
+                failed_steps=failed_steps,
+            )
+            log_header("Available Cleanup Tasks (Dry Run)")
+            if not cleanup_items:
+                log_ok("Nothing to clean up.")
+            else:
+                for c_item in cleanup_items:
+                    print(f"  {c_item.label}")
+
+        reboot_req = check_reboot_required()
+        print_summary(
+            elapsed_sec=time.monotonic() - start_time,
+            dry_run=True,
+            failed_steps=failed_steps,
+            reboot_required=reboot_req,
+        )
+        return 1 if failed_steps else 0
+
+    app_restart_needed = False
+    if updates:
+        if args.auto_all:
+            selected_updates = list(updates)
+        else:
+            selected_updates = run_checklist(
+                "Select updates to install",
+                updates,
+                format_update_item,
+                cancel_label="quit",
+                default_selected=False,
+            )
+            if selected_updates is None:
+                log_info("Cancelled by user. No changes were made.")
+                return 0
+
+        if selected_updates:
+            log_info(
+                "Selected for update: " + ", ".join(f"{it.name} ({it.source})" for it in selected_updates)
+            )
+            app_restart_needed = install_selected_updates(selected_updates, runner, failed_steps)
+        else:
+            log_info("No updates selected; skipping installations.")
+    else:
+        log_header("Updates")
+        log_ok("All checked applications and packages are already up to date.")
+
+    if not args.no_clean and (has_apt or has_snap):
+        cleanup_items = get_cleanup_items(
+            check_apt=has_apt and apt_ready,
+            check_snap=has_snap and snap_ready,
+            failed_steps=failed_steps,
+        )
+        if not cleanup_items:
+            log_header("Cleanup")
+            log_ok("Nothing to clean up.")
+        else:
+            if args.auto_all:
+                selected_cleanup = list(cleanup_items)
+            else:
+                selected_cleanup = run_checklist(
+                    "Select cleanup tasks to run",
+                    cleanup_items,
+                    lambda item: item.label,
+                    cancel_label="skip",
+                    default_selected=False,
+                )
+            if selected_cleanup:
+                run_selected_cleanup(selected_cleanup, runner, failed_steps)
+            else:
+                log_header("Cleanup")
+                log_info("Cleanup skipped.")
+
+    reboot_req = check_reboot_required()
+    print_summary(
+        elapsed_sec=time.monotonic() - start_time,
+        dry_run=False,
+        failed_steps=failed_steps,
+        reboot_required=reboot_req,
+        app_restart_needed=app_restart_needed,
+    )
+    return 1 if failed_steps else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.", file=sys.stderr)
+        sys.exit(130)
+    except RuntimeError as err:
+        log_err(str(err))
+        sys.exit(1)

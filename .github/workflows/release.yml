@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches VERSION
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          expected="v$(cat VERSION)"
+          if [ "$tag" != "$expected" ]; then
+            echo "Tag $tag does not match VERSION ($expected)" >&2
+            exit 1
+          fi
+
+      - name: Build and verify distribution archive and .deb package
+        run: make dist
+
+      - name: Select release notes
+        id: notes
+        run: |
+          notes_file="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes_file" ]; then
+            echo "use_file=true" >> "$GITHUB_OUTPUT"
+            echo "body_path=$notes_file" >> "$GITHUB_OUTPUT"
+          else
+            echo "use_file=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish GitHub Release (with release notes file)
+        if: steps.notes.outputs.use_file == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "update-system ${GITHUB_REF_NAME}"
+          body_path: ${{ steps.notes.outputs.body_path }}
+          files: |
+            dist/update-system-${{ github.ref_name }}.tar.gz
+            dist/update-system_*_all.deb
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release (auto-generated notes fallback)
+        if: steps.notes.outputs.use_file != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "update-system ${GITHUB_REF_NAME}"
+          generate_release_notes: true
+          files: |
+            dist/update-system-${{ github.ref_name }}.tar.gz
+            dist/update-system_*_all.deb
+            dist/SHA256SUMS

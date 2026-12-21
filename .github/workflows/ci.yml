@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Python version
+        run: python3 --version
+
+      - name: Run lint and version checks
+        run: make lint
+
+      - name: Run test suite
+        run: make test
+
+      - name: Verify install, uninstall, .deb, and dist packaging
+        run: |
+          tmp_home="$(mktemp -d)"
+          HOME="$tmp_home" ./install.sh
+          PATH="$tmp_home/.local/bin:$PATH" update-system --version
+          PATH="$tmp_home/.local/bin:$PATH" update-system --help >/dev/null
+          HOME="$tmp_home" ./uninstall.sh
+          make dist
+          dpkg-deb --info dist/update-system_*.deb
+          dpkg-deb --contents dist/update-system_*.deb
+          (cd dist && sha256sum -c SHA256SUMS)
