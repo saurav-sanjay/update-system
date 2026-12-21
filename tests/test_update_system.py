@@ -80,11 +80,12 @@ def run_pty_checklist(mod, items, keys: list[bytes], rows: int = 24, cols: int =
         res = mod.run_checklist("Test Select", items, lambda x: x, cancel_label="quit")
         if res is None:
             os._exit(42)
-        print("RESULT:" + "|".join(res))
+        os.write(1, ("RESULT:" + "|".join(res) + "\n").encode("utf-8"))
         os._exit(0)
 
     os.close(slave_fd)
     output = bytearray()
+    ready_event = threading.Event()
 
     def reader():
         while True:
@@ -93,20 +94,23 @@ def run_pty_checklist(mod, items, keys: list[bytes], rows: int = 24, cols: int =
                 if not chunk:
                     break
                 output.extend(chunk)
+                if b"Selected:" in output:
+                    ready_event.set()
             except OSError:
                 break
 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
 
-    time.sleep(0.1)
+    ready_event.wait(timeout=3.0)
+    time.sleep(0.03)
     for k in keys:
         os.write(master_fd, k)
-        time.sleep(0.15 if k == b"\x1b" else 0.03)
+        time.sleep(0.15 if k == b"\x1b" else 0.04)
 
     _, status = os.waitpid(pid, 0)
+    t.join(timeout=2.0)
     os.close(master_fd)
-    t.join(timeout=1.0)
     return os.waitstatus_to_exitcode(status), output.decode("utf-8", errors="replace")
 
 
