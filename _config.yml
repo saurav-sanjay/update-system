@@ -1,0 +1,26 @@
+title: update-system
+description: Interactive Ubuntu/Debian updater for APT, Snap, and Antigravity
+url: "https://saurav-sanjay.github.io"
+baseurl: "/update-system"
+
+defaults:
+  - scope:
+      path: ""
+    values:
+      image:
+        path: /docs/assets/social-preview.png
+        width: 1280
+        height: 640
+        alt: "update-system interactive terminal checklist preview"
+
+twitter:
+  card: summary_large_image
+
+exclude:
+  - Makefile
+  - tests
+  - dist
+  - install.sh
+  - uninstall.sh
+  - bin
+  - VERSION

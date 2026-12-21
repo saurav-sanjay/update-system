@@ -1,5 +1,7 @@
 # update-system
 
+![update-system interactive terminal updater preview](docs/assets/social-preview.png)
+
 An interactive Ubuntu/Debian command-line updater that lets you pick which **APT packages**, **Snap apps**, and optional **Antigravity** desktop releases to update—and which cleanup tasks to run—through a lightweight terminal checklist.
 
 Zero external Python dependencies. Works out of the box with standard Python 3.10+.
